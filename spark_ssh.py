@@ -16,24 +16,50 @@ import asyncio
 import re
 import shlex
 import time
+import warnings
 from typing import Any, AsyncIterator, Sequence
 
 import requests
 from airflow.exceptions import AirflowException
-from airflow.hooks.base import BaseHook
+from airflow.sdk import BaseHook
 from airflow.models import BaseOperator
 from airflow.providers.ssh.hooks.ssh import SSHHook
 from airflow.triggers.base import BaseTrigger, TriggerEvent
 
+try:
+    # Same import as SparkSubmitOperator: the SDK mixin on Airflow 3.3+, otherwise common-compat's stand-in.
+    from airflow.providers.common.compat.sdk import ResumableJobMixin
+except ImportError:
+    # common-compat too old to know about ResumableJobMixin. Mirror its stand-in: without a
+    # task_state_store there is nothing to resume from, so every try submits a new job.
+    _DURABLE_UNSET: Any = object()
+
+    class ResumableJobMixin:  # type: ignore[no-redef]
+        external_id_key: str = "remote_job_id"
+
+        def __init__(self, *, durable: bool = _DURABLE_UNSET, **kwargs: Any) -> None:
+            if durable is not _DURABLE_UNSET:
+                warnings.warn("`durable` has no effect on Airflow versions below 3.3.", UserWarning, stacklevel=2)
+            super().__init__(**kwargs)
+            self.durable = False
+
+        def execute_resumable(self, context) -> Any:
+            external_id = self.submit_job(context)
+            self.poll_until_complete(external_id, context)
+            return self.get_job_result(external_id, context)
+
+
 # The same pattern SparkSubmitHook uses for standalone cluster mode, e.g. driver-20261106101500-0003
 DRIVER_ID_RE = re.compile(r"(driver-\d+-\d+)")
-# Task state store key (Airflow 3.3+) that lets a retry reattach to the running driver
+# Task state store key (Airflow 3.3+) that lets a retry reattach to the running driver.
+# Renaming it breaks in-flight retries, which would look under the new key and resubmit.
 DRIVER_ID_STATE_KEY = "spark_driver_id"
 
 # Standalone DriverState values
 SUCCESS_STATES = {"FINISHED"}  # the driver exited with code 0
 FAILURE_STATES = {"FAILED", "KILLED", "ERROR"}  # FAILED means a non-zero exit code
-# SUBMITTED, RUNNING, RELAUNCHING, UNKNOWN -> keep polling
+ACTIVE_STATES = {"SUBMITTED", "RUNNING", "RELAUNCHING", "UNKNOWN"}  # keep polling / reattach on retry
+NOT_FOUND_STATE = "NOT_FOUND"  # our marker for a driver the master does not know
 
 
 class SparkRestClient:
@@ -41,6 +67,9 @@ class SparkRestClient:
 
     Takes an Airflow HTTP connection. Host can be "my.spark.cluster.local" (schema=https) or
     "https://my.spark.cluster.local". Optional extras: {"verify": false | "/path/ca.pem", "timeout": 30}
+
+    Authenticates with a JWT sent as "Authorization: Bearer <token>". Put the token in the
+    connection's Password field (masked in the UI and logs), or in the "token" extra.
     """
 
     def __init__(self, conn_id: str):
@@ -54,11 +83,14 @@ class SparkRestClient:
             self.base_url = f"{conn.schema or 'https'}://{host}{port}"
         self.verify = extra.get("verify", True)
         self.timeout = extra.get("timeout", 30)
-        self.auth = (conn.login, conn.password) if conn.login else None
+        token = conn.password or extra.get("token")
+        if not token:
+            raise AirflowException(f"Connection {conn_id!r} has no JWT; set its password or the 'token' extra")
+        self.headers = {"Authorization": f"Bearer {token}"}
 
     def _request(self, method: str, path: str) -> dict:
         resp = requests.request(
-            method, f"{self.base_url}{path}", auth=self.auth, verify=self.verify, timeout=self.timeout
+            method, f"{self.base_url}{path}", headers=self.headers, verify=self.verify, timeout=self.timeout
         )
         resp.raise_for_status()
         return resp.json()
@@ -129,8 +161,13 @@ class SparkDriverStatusTrigger(BaseTrigger):
             await asyncio.sleep(self.poll_interval)
 
 
-class SSHSparkSubmitOperator(BaseOperator):
+class SSHSparkSubmitOperator(ResumableJobMixin, BaseOperator):
     """Roughly matches SparkSubmitOperator's interface, but submits over SSH and polls over REST.
+
+    Like SparkSubmitOperator it uses ResumableJobMixin: with ``durable=True`` (the default) on
+    Airflow 3.3+, the driver ID goes to the task state store right after submission, and a retry
+    reattaches to that driver if it is still active or already FINISHED instead of submitting
+    another one. Below Airflow 3.3 every try submits a new driver.
 
     :param application: a JAR or file path that every worker can read (HDFS/S3/shared FS, or the
         same local path on every worker), because the driver runs on a worker in cluster mode.
@@ -142,6 +179,7 @@ class SSHSparkSubmitOperator(BaseOperator):
         "files", "py_files", "jars", "packages", "env_vars", "spark_submit_extra_args",
     )
     ui_color = "#FF9933"
+    external_id_key = DRIVER_ID_STATE_KEY
 
     def __init__(
         self,
@@ -170,8 +208,7 @@ class SSHSparkSubmitOperator(BaseOperator):
         poll_interval: float = 30,
         max_poll_failures: int = 5,
         deferrable: bool = False,
-        durable: bool = True,
-        **kwargs,
+        **kwargs,  # includes durable, handled by ResumableJobMixin
     ):
         super().__init__(**kwargs)
         self.application = application
@@ -198,7 +235,6 @@ class SSHSparkSubmitOperator(BaseOperator):
         self.poll_interval = poll_interval
         self.max_poll_failures = max_poll_failures
         self.deferrable = deferrable
-        self.durable = durable
         self._driver_id: str | None = None
 
     # ---------- command building ----------
@@ -256,31 +292,35 @@ class SSHSparkSubmitOperator(BaseOperator):
         self.log.info("Submitted driver %s", match.group(1))
         return match.group(1)
 
-    def _resume_driver_id(self, store) -> str | None:
-        """Return a driver ID from a previous try that is still worth tracking, or None to resubmit."""
-        driver_id = store.get(DRIVER_ID_STATE_KEY, None)
-        if not driver_id:
-            return None
-        # Exceptions propagate on purpose: if we cannot tell whether the old driver is alive,
-        # failing this try is safer than submitting a duplicate job.
-        resp = SparkRestClient(self.spark_rest_conn_id).status(driver_id)
-        outcome = interpret_status(resp)
-        if outcome in ("running", "success"):
-            self.log.info("Reattaching to driver %s from a previous try (state: %s)", driver_id, resp.get("driverState"))
-            return driver_id
-        self.log.info("Previous driver %s is %s (%s); submitting a new one", driver_id, outcome, resp.get("driverState"))
-        store.delete(DRIVER_ID_STATE_KEY)
-        return None
-
     def execute(self, context) -> str:
-        # The task state store exists on Airflow 3.3+. On older versions every try submits a new driver.
-        store = context.get("task_state_store") if self.durable else None
-        self._driver_id = self._resume_driver_id(store) if store is not None else None
-        if self._driver_id is None:
-            self._driver_id = self.submit()
-            if store is not None:
-                store.set(DRIVER_ID_STATE_KEY, self._driver_id)
-        context["ti"].xcom_push(key="driver_id", value=self._driver_id)
+        return self.execute_resumable(context)
+
+    # ---------- ResumableJobMixin hooks ----------
+
+    def submit_job(self, context) -> str:
+        return self.submit()
+
+    def get_job_status(self, external_id, context) -> str:
+        # Called on retry to decide between reattaching and resubmitting. Errors propagate on
+        # purpose: if we cannot tell whether the old driver is alive, failing this try is safer
+        # than submitting a duplicate job.
+        resp = SparkRestClient(self.spark_rest_conn_id).status(external_id)
+        if not resp.get("success", False):
+            return NOT_FOUND_STATE  # unknown driver: neither active nor succeeded, so resubmit
+        return (resp.get("driverState") or "").upper()
+
+    def is_job_active(self, status: str) -> bool:
+        return status in ACTIVE_STATES
+
+    def is_job_succeeded(self, status: str) -> bool:
+        return status in SUCCESS_STATES
+
+    def get_job_result(self, external_id, context) -> str:
+        return external_id
+
+    def poll_until_complete(self, external_id, context) -> str:
+        self._driver_id = external_id
+        context["ti"].xcom_push(key="driver_id", value=external_id)
 
         if self.deferrable:
             self.defer(
@@ -294,13 +334,8 @@ class SSHSparkSubmitOperator(BaseOperator):
             )
 
         self._poll(self._driver_id)
-        self._forget_driver(context)
+        # The mixin returns this as the task result when it reattaches to a running driver
         return self._driver_id
-
-    def _forget_driver(self, context) -> None:
-        # Drop the ID once the job has succeeded, so clearing the task later runs the job again.
-        if (store := context.get("task_state_store")) is not None:
-            store.delete(DRIVER_ID_STATE_KEY)
 
     def _poll(self, driver_id: str) -> None:
         client = SparkRestClient(self.spark_rest_conn_id)
@@ -338,7 +373,6 @@ class SSHSparkSubmitOperator(BaseOperator):
                 f"Driver {event['driver_id']} ended in {resp.get('driverState')}: {resp.get('message', '')}"
             )
         self.log.info("Driver %s finished", event["driver_id"])
-        self._forget_driver(context)
         return event["driver_id"]
 
     def on_kill(self) -> None:
