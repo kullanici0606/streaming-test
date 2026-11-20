@@ -1,0 +1,24 @@
+[project]
+name = "dlt-db-schema-mcp"
+version = "0.1.0"
+description = "Read-only table metadata MCP using dlt .dlt/secrets.toml connections"
+requires-python = ">=3.11"
+dependencies = [
+  "mcp>=2",
+  "sqlalchemy>=2.0",
+  "oracledb",                 # thin mode, no Instant Client needed
+  "psycopg[binary]",
+  "pymysql",
+  "pyodbc",                   # also needs OS package msodbcsql18
+  "pyiceberg[pyarrow,s3fs,sql-postgres]",
+]
+
+[project.scripts]
+dlt-db-schema-mcp = "dlt_db_schema_mcp:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["dlt_db_schema_mcp"]
