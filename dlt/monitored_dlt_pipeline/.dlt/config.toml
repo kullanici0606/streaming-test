@@ -1,0 +1,22 @@
+[runtime]
+# Keep everything local: no anonymous usage stats sent to dltHub.
+dlthub_telemetry = false
+# WARNING is dlt's default; INFO is the recommended level for diagnosing problems.
+log_level = "INFO"
+
+[data_writer]
+# Main memory knob. Note: [extract] data_writer.buffer_max_items is NOT read; this key is.
+# Keep it set: if it's unset, dlt's Airflow helper silently forces it to 1000.
+buffer_max_items = 5000
+
+[normalize]
+workers = 1
+
+[load]
+workers = 4
+# Fail the run if any load job fails (the default; kept explicit).
+raise_on_failed_jobs = true
+
+[dlt_ops]
+# health_check.py: alert if a pipeline has not succeeded for this long (daily loads: 25h)
+freshness_max_age_minutes = 1500

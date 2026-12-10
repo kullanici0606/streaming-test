@@ -1,0 +1,22 @@
+{$DOMAIN} {
+	# Own certificate (from ./certs). cert.pem = server cert + intermediates.
+	# No ACME / Let's Encrypt is used when a cert is given here.
+	tls /etc/caddy/certs/cert.pem /etc/caddy/certs/key.pem
+
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+
+	# Large uploads: no body size limit, long timeouts are Caddy's default.
+	reverse_proxy sftpgo:8080
+
+	log {
+		output stdout
+		format console
+	}
+}

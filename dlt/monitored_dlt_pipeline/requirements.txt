@@ -1,0 +1,2 @@
+dlt[postgres]==1.32.0
+psutil      # memory/CPU lines in the progress log; without it they are silently skipped

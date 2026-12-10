@@ -1,0 +1,7 @@
+.venv/
+.dlt/secrets.toml
+*.duckdb
+*.duckdb.wal
+logs/
+metrics/
+__pycache__/

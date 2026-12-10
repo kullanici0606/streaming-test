@@ -1,0 +1,85 @@
+# SFTPGo as an S3 web browser, with per-bucket S3 keys and LDAP login.
+#
+#   cp .env.example .env   # fill in values
+#   docker compose up -d
+#   open https://$DOMAIN/web/admin   (admin UI)
+#        https://$DOMAIN/web/client  (user file browser)
+#
+# See README.md for the per-bucket setup steps.
+
+services:
+  caddy:
+    image: caddy:2.8
+    container_name: caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"       # redirect to HTTPS only
+      - "443:443"
+      - "443:443/udp" # HTTP/3
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./certs:/etc/caddy/certs:ro   # cert.pem + key.pem
+      - caddy-data:/data      # certificates, keep this
+      - caddy-config:/config
+    networks: [web]
+    depends_on: [sftpgo]
+
+  sftpgo:
+    # "-plugins" tag = standard image + official plugins in /usr/local/bin
+    image: drakkan/sftpgo:v2.6-plugins
+    container_name: sftpgo
+    restart: unless-stopped
+    # 8080 is reachable only through Caddy, not published on the host
+    expose:
+      - "8080"
+    # ports:
+    #   - "2022:2022" # SFTP, uncomment if you also want SFTP access
+    networks: [web]
+    volumes:
+      - sftpgo-data:/srv/sftpgo      # local user homes / misc data
+      - sftpgo-home:/var/lib/sftpgo  # SQLite DB, host keys
+    environment:
+      # --- first admin, created on first start only ---
+      SFTPGO_DATA_PROVIDER__CREATE_DEFAULT_ADMIN: "true"
+      SFTPGO_DEFAULT_ADMIN_USERNAME: ${SFTPGO_ADMIN_USER:-admin}
+      SFTPGO_DEFAULT_ADMIN_PASSWORD: ${SFTPGO_ADMIN_PASSWORD:?set SFTPGO_ADMIN_PASSWORD in .env}
+
+      # --- behind Caddy: trust its X-Forwarded-For for real client IPs ---
+      SFTPGO_HTTPD__BINDINGS__0__PROXY_ALLOWED: 172.30.0.0/24
+      SFTPGO_HTTPD__BINDINGS__0__CLIENT_IP_PROXY_HEADER: X-Forwarded-For
+
+      # --- LDAP auth plugin ---
+      SFTPGO_PLUGINS__0__TYPE: auth
+      SFTPGO_PLUGINS__0__AUTH_OPTIONS__SCOPE: "5"   # 1=password + 4=keyboard-interactive
+      SFTPGO_PLUGINS__0__CMD: /usr/local/bin/sftpgo-plugin-auth
+      SFTPGO_PLUGINS__0__ARGS: serve
+      SFTPGO_PLUGINS__0__AUTO_MTLS: "1"
+
+      SFTPGO_PLUGIN_AUTH_LDAP_URL: ${LDAP_URL:?set LDAP_URL in .env}
+      SFTPGO_PLUGIN_AUTH_LDAP_BASE_DN: ${LDAP_BASE_DN}
+      SFTPGO_PLUGIN_AUTH_LDAP_BIND_DN: ${LDAP_BIND_DN}
+      SFTPGO_PLUGIN_AUTH_LDAP_PASSWORD: ${LDAP_BIND_PASSWORD}
+      SFTPGO_PLUGIN_AUTH_LDAP_SEARCH_QUERY: ${LDAP_SEARCH_QUERY}
+      SFTPGO_PLUGIN_AUTH_LDAP_GROUP_ATTRIBUTES: ${LDAP_GROUP_ATTRIBUTES:-memberOf}
+      SFTPGO_PLUGIN_AUTH_STARTTLS: ${LDAP_STARTTLS:-0}
+      SFTPGO_PLUGIN_AUTH_SKIP_TLS_VERIFY: ${LDAP_SKIP_TLS_VERIFY:-0}
+      # LDAP groups whose CN starts with this prefix become SFTPGo
+      # "membership" groups with the SAME name (prefix is kept, lowercased).
+      SFTPGO_PLUGIN_AUTH_MEMBERSHIP_GROUP_PREFIX: ${LDAP_GROUP_PREFIX:-s3_}
+      # Reject LDAP users who are not in any mapped group.
+      SFTPGO_PLUGIN_AUTH_REQUIRE_GROUPS: "true"
+      SFTPGO_PLUGIN_AUTH_CACHE_TIME: "60"
+
+networks:
+  web:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  sftpgo-data:
+  sftpgo-home:
+  caddy-data:
+  caddy-config:
