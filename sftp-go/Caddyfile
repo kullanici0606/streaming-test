@@ -1,4 +1,5 @@
-{$DOMAIN} {
+# Listen port is set here: HTTPS on 8443
+{$DOMAIN}:8443 {
 	# Own certificate (from ./certs). cert.pem = server cert + intermediates.
 	# No ACME / Let's Encrypt is used when a cert is given here.
 	tls /etc/caddy/certs/cert.pem /etc/caddy/certs/key.pem

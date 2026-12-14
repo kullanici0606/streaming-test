@@ -1,11 +1,12 @@
-# SFTPGo as an S3 web browser, with per-bucket S3 keys and LDAP login.
+# SFTPGo as an S3 web browser, LDAP login via a small hook (no LDAP service
+# account needed), HTTPS via Caddy on 8443.
 #
 #   cp .env.example .env   # fill in values
-#   docker compose up -d
-#   open https://$DOMAIN/web/admin   (admin UI)
-#        https://$DOMAIN/web/client  (user file browser)
+#   docker compose up -d --build
+#   open https://$DOMAIN:8443/web/admin   (admin UI)
+#        https://$DOMAIN:8443/web/client  (user file browser)
 #
-# See README.md for the per-bucket setup steps.
+# See README.md and docs/ldap-login.md.
 
 services:
   caddy:
@@ -13,22 +14,20 @@ services:
     container_name: caddy
     restart: unless-stopped
     ports:
-      - "80:80"       # redirect to HTTPS only
-      - "443:443"
-      - "443:443/udp" # HTTP/3
+      - "8443:8443"
+      - "8443:8443/udp" # HTTP/3
     environment:
       DOMAIN: ${DOMAIN:?set DOMAIN in .env}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./certs:/etc/caddy/certs:ro   # cert.pem + key.pem
-      - caddy-data:/data      # certificates, keep this
+      - caddy-data:/data
       - caddy-config:/config
     networks: [web]
     depends_on: [sftpgo]
 
   sftpgo:
-    # "-plugins" tag = standard image + official plugins in /usr/local/bin
-    image: drakkan/sftpgo:v2.6-plugins
+    image: drakkan/sftpgo:v2.6
     container_name: sftpgo
     restart: unless-stopped
     # 8080 is reachable only through Caddy, not published on the host
@@ -36,7 +35,7 @@ services:
       - "8080"
     # ports:
     #   - "2022:2022" # SFTP, uncomment if you also want SFTP access
-    networks: [web]
+    networks: [web, auth]
     volumes:
       - sftpgo-data:/srv/sftpgo      # local user homes / misc data
       - sftpgo-home:/var/lib/sftpgo  # SQLite DB, host keys
@@ -46,37 +45,49 @@ services:
       SFTPGO_DEFAULT_ADMIN_USERNAME: ${SFTPGO_ADMIN_USER:-admin}
       SFTPGO_DEFAULT_ADMIN_PASSWORD: ${SFTPGO_ADMIN_PASSWORD:?set SFTPGO_ADMIN_PASSWORD in .env}
 
+      # 7 = any UTF-8 (1) + case-insensitive/lowercase (2) + trim spaces (4)
+      SFTPGO_DATA_PROVIDER__NAMING_RULES: "7"
+
       # --- behind Caddy: trust its X-Forwarded-For for real client IPs ---
       SFTPGO_HTTPD__BINDINGS__0__PROXY_ALLOWED: 172.30.0.0/24
       SFTPGO_HTTPD__BINDINGS__0__CLIENT_IP_PROXY_HEADER: X-Forwarded-For
 
-      # --- LDAP auth plugin ---
-      SFTPGO_PLUGINS__0__TYPE: auth
-      SFTPGO_PLUGINS__0__AUTH_OPTIONS__SCOPE: "5"   # 1=password + 4=keyboard-interactive
-      SFTPGO_PLUGINS__0__CMD: /usr/local/bin/sftpgo-plugin-auth
-      SFTPGO_PLUGINS__0__ARGS: serve
-      SFTPGO_PLUGINS__0__AUTO_MTLS: "1"
+      # --- LDAP login hook (see docs/ldap-login.md) ---
+      SFTPGO_DATA_PROVIDER__EXTERNAL_AUTH_HOOK: http://ldap-auth:9000/auth
+      SFTPGO_DATA_PROVIDER__EXTERNAL_AUTH_SCOPE: "1"   # passwords only
+      SFTPGO_HTTP__HEADERS__0__KEY: X-Hook-Secret
+      SFTPGO_HTTP__HEADERS__0__VALUE: ${HOOK_SECRET:?set HOOK_SECRET in .env}
+      SFTPGO_HTTP__HEADERS__0__URL: http://ldap-auth:9000/
+    depends_on:
+      ldap-auth:
+        condition: service_healthy
 
-      SFTPGO_PLUGIN_AUTH_LDAP_URL: ${LDAP_URL:?set LDAP_URL in .env}
-      SFTPGO_PLUGIN_AUTH_LDAP_BASE_DN: ${LDAP_BASE_DN}
-      SFTPGO_PLUGIN_AUTH_LDAP_BIND_DN: ${LDAP_BIND_DN}
-      SFTPGO_PLUGIN_AUTH_LDAP_PASSWORD: ${LDAP_BIND_PASSWORD}
-      SFTPGO_PLUGIN_AUTH_LDAP_SEARCH_QUERY: ${LDAP_SEARCH_QUERY}
-      SFTPGO_PLUGIN_AUTH_LDAP_GROUP_ATTRIBUTES: ${LDAP_GROUP_ATTRIBUTES:-memberOf}
-      SFTPGO_PLUGIN_AUTH_STARTTLS: ${LDAP_STARTTLS:-0}
-      SFTPGO_PLUGIN_AUTH_SKIP_TLS_VERIFY: ${LDAP_SKIP_TLS_VERIFY:-0}
-      # LDAP groups whose CN starts with this prefix become SFTPGo
-      # "membership" groups with the SAME name (prefix is kept, lowercased).
-      SFTPGO_PLUGIN_AUTH_MEMBERSHIP_GROUP_PREFIX: ${LDAP_GROUP_PREFIX:-s3_}
-      # Reject LDAP users who are not in any mapped group.
-      SFTPGO_PLUGIN_AUTH_REQUIRE_GROUPS: "true"
-      SFTPGO_PLUGIN_AUTH_CACHE_TIME: "60"
+  ldap-auth:
+    build: ./ldap-auth
+    image: local/sftpgo-ldap-auth
+    container_name: ldap-auth
+    restart: unless-stopped
+    # no ports: only SFTPGo (on the "auth" network) can reach it
+    networks: [auth]
+    volumes:
+      - ./ldap-ca:/etc/ldap-auth/ca:ro   # CA that signed the LDAP server cert
+    environment:
+      HOOK_SECRET: ${HOOK_SECRET}
+      LDAP_URL: ${LDAP_URL:?set LDAP_URL in .env}
+      LDAP_BIND_TEMPLATE: ${LDAP_BIND_TEMPLATE:?set LDAP_BIND_TEMPLATE in .env}
+      LDAP_STARTTLS: ${LDAP_STARTTLS:-0}
+      LDAP_CA_FILE: ${LDAP_CA_FILE:-}
+      LDAP_BASE_DN: ${LDAP_BASE_DN:-}
+      LDAP_USER_FILTER: ${LDAP_USER_FILTER:-}
+      SFTPGO_TEAM_GROUP: ${SFTPGO_TEAM_GROUP:-team}
+      SFTPGO_ROOT_PERMISSIONS: ${SFTPGO_ROOT_PERMISSIONS:-list}
 
 networks:
   web:
     ipam:
       config:
         - subnet: 172.30.0.0/24
+  auth: {}   # SFTPGo <-> hook; hook also needs outbound access to LDAP
 
 volumes:
   sftpgo-data:
