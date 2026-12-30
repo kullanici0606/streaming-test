@@ -1,0 +1,91 @@
+# Copy to tables.yaml and adjust. Passwords come from environment variables.
+connections:
+  oracle:
+    dsn: "oracle-host:1521/ORCLPDB1"     # host:port/service_name or a TNS alias
+    user: MIGVAL                          # needs SELECT + FLASHBACK on the tables, SELECT on ALL_TAB_COLUMNS
+    password: ${ORACLE_PASSWORD}
+    # thick_mode: true                    # only for very old Oracle versions / native network encryption
+    # lib_dir: /opt/oracle/instantclient_21_12
+  starrocks:
+    host: starrocks-fe.internal
+    port: 9030                            # FE MySQL protocol port
+    user: migval
+    password: ${STARROCKS_PASSWORD}
+    catalog: iceberg_catalog              # external catalog pointing at the Iceberg catalog
+
+settings:
+  output_dir: reports
+  fail_on_warn: false
+  float_rel_tol: 1.0e-9                   # per value, float/double columns only
+  float_abs_tol: 1.0e-9
+  sum_rel_tol: 1.0e-6                     # sums of float/double columns
+  refresh_target_metadata: false          # run REFRESH EXTERNAL TABLE before validating
+
+# Applied to every table unless overridden.
+defaults:
+  use_flashback: true                     # read Oracle AS OF SCN (current SCN if scn not set)
+  empty_string_as_null: true              # target '' is treated as NULL (Oracle semantics)
+  rtrim_char: true                        # trailing spaces of CHAR/NCHAR are ignored
+  row_compare: bucketed                   # bucketed | sample | full | none
+  max_drilldown_buckets: 20
+  max_reported_diffs: 50
+  # oracle_hint: "PARALLEL(8)"
+
+tables:
+  # Typical large fact table: integer PK -> MOD buckets, date partition counts, KPI checks.
+  - name: orders
+    source: SALES.ORDERS
+    target: sales.orders                  # db.table (catalog from connection) or catalog.db.table
+    primary_key: [ORDER_ID]
+    scn: 123456789012                     # SCN used by the load; omit to use the current SCN
+    snapshot_id: 8744736658442914487      # Iceberg snapshot produced by the load
+    partition:
+      column: ORDER_DATE
+      granularity: month                  # day | month | year | value
+    bucket:
+      type: mod                           # auto | mod | date | custom | none
+      column: ORDER_ID
+      buckets: 1024
+    exclude_columns: [LEGACY_ROWID]
+    column_map:                           # Oracle column -> Iceberg column when renamed
+      CUST_NO: customer_id
+    float_columns:                        # optional per-column relative tolerance
+      DISCOUNT_RATE: 1.0e-7
+    custom_checks:
+      - name: revenue_2025
+        oracle_sql: >-
+          SELECT SUM(amount), COUNT(DISTINCT cust_no) FROM {source}
+          WHERE order_date >= DATE '2025-01-01' AND order_date < DATE '2026-01-01'
+        starrocks_sql: >-
+          SELECT SUM(amount), COUNT(DISTINCT customer_id) FROM {target}
+          WHERE order_date >= '2025-01-01' AND order_date < '2026-01-01'
+
+  # Small dimension table: compare every row.
+  - name: countries
+    source: REF.COUNTRIES
+    target: ref.countries
+    primary_key: [COUNTRY_CODE]
+    row_compare: full
+
+  # String / composite key, no integer to bucket on: random sample + custom bucket expression.
+  - name: customer_addresses
+    source: CRM.CUSTOMER_ADDRESSES
+    target: crm.customer_addresses
+    primary_key: [CUSTOMER_ID, ADDRESS_TYPE]
+    bucket:
+      type: mod
+      column: CUSTOMER_ID
+      buckets: 256
+    row_compare: sample
+    sample_percent: 0.5
+    sample_max_rows: 20000
+
+  # Validate only the window that has been migrated / is stable (e.g. during CDC dual-run).
+  - name: events_recent
+    source: APP.EVENTS
+    target: app.events
+    primary_key: [EVENT_ID]
+    source_filter: "event_ts >= TIMESTAMP '2026-12-01 00:00:00' AND event_ts < TIMESTAMP '2026-12-28 00:00:00'"
+    target_filter: "event_ts >= '2026-12-01 00:00:00' AND event_ts < '2026-12-28 00:00:00'"
+    partition: {column: EVENT_TS, granularity: day}
+    checks: [schema, row_count, partition_counts, bucket_fingerprint, row_diff, target_pk_unique]
