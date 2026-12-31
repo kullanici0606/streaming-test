@@ -7,10 +7,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .config import Settings, TableConfig
+from .config import ALL_CHECKS, Settings, TableConfig
 from .dialects import ORACLE, STARROCKS
 from .normalize import as_number, jsonable, normalize, normalize_key, normalize_key_part, values_equal
-from .schema import FAIL, PASS, STRING_KINDS, TIME_KINDS, WARN, ColumnPair, SchemaMatch, compatibility
+from .schema import (DATA_LOSS, DEVIATION, FAIL, NUMBER_FIT_OK, PASS, STRING_KINDS, TIME_KINDS,
+                     WARN, ColumnPair, SchemaMatch, compatibility, fetch_oracle_comments,
+                     fetch_starrocks_comments, needs_profile, number_fit,
+                     number_fit_applies, starrocks_column, target_scale, type_key)
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +49,7 @@ class Context:
     schema: SchemaMatch
     scn: Optional[int] = None
     cache: Dict[str, Any] = field(default_factory=dict)
+    checks: List[str] = field(default_factory=lambda: list(ALL_CHECKS))   # checks run in this validation
     _pool: ThreadPoolExecutor = field(default_factory=lambda: ThreadPoolExecutor(max_workers=2))
 
     # --- helpers ------------------------------------------------------------------------------
@@ -117,6 +121,10 @@ def check_schema(ctx: Context) -> List[CheckResult]:
     columns = []
     for p in sm.pairs:
         status, msg = compatibility(p.src, p.tgt)
+        if status == PASS and needs_profile(p.src) and number_fit_applies(p.src, p.tgt) \
+                and "number_fit" not in ctx.checks:
+            status, msg = WARN, (f"Oracle NUMBER without precision mapped to {p.tgt.type}; "
+                                 "scale and range are not checked because number_fit is not run")
         columns.append({"column": p.src.name, "target_column": p.tgt.name, "source_type": p.src.type,
                         "target_type": p.tgt.type, "status": status, "message": msg})
     statuses = [c["status"] for c in columns]
@@ -136,6 +144,138 @@ def check_schema(ctx: Context) -> List[CheckResult]:
         "issues": [c for c in columns if c["status"] != PASS],
         "columns": columns,
     })]
+
+
+# =============================================================================================
+# L0 number_fit: target scale must equal the scale the NUMBER needs
+# =============================================================================================
+def _number_profiles(ctx: Context, pairs: List[ColumnPair]) -> Dict[str, Dict[str, Any]]:
+    """One Oracle scan (chunked) with non-null count, MIN, MAX and, without declared scale, the needed scale."""
+    items = []
+    for p in pairs:
+        e = p.src_expr()
+        items += [(p, "non_null", ORACLE.count_not_null(e)), (p, "min", f"MIN({e})"), (p, "max", f"MAX({e})")]
+        if p.src.scale is None:
+            items.append((p, "scale", ORACLE.needed_scale(e, target_scale(p.tgt))))
+    out: Dict[str, Dict[str, Any]] = {p.src.name: {"scale": None} for p in pairs}
+    for chunk in _chunks(items, ctx.table.max_metrics_per_query):
+        if not chunk:
+            continue
+        _, rows = ctx.src.query(
+            f"SELECT {ctx.hint()}{', '.join(m[2] for m in chunk)} FROM {ctx.src_ref}{ctx.src_where()}")
+        for (p, name, _), v in zip(chunk, rows[0]):
+            out[p.src.name][name] = v
+    return out
+
+
+def check_number_fit(ctx: Context) -> List[CheckResult]:
+    pairs = [p for p in ctx.schema.pairs if number_fit_applies(p.src, p.tgt)]
+    accepted = ctx.table.accepted_types
+    unused = sorted(set(accepted) - {p.src.name.upper() for p in pairs})
+    if not pairs:
+        return [CheckResult("number_fit", SKIP, "no Oracle NUMBER columns with an integer or decimal target",
+                            {"unused_acceptances": unused} if unused else {})]
+    to_profile = [p for p in pairs if needs_profile(p.src) and target_scale(p.tgt) is not None]
+    profiles = _number_profiles(ctx, to_profile) if to_profile else {}
+
+    findings, statuses = [], []
+    n_dev = n_acc = n_loss = 0
+    for p in pairs:
+        finding, msg, info = number_fit(p.src, p.tgt, profiles.get(p.src.name))
+        acc = accepted.get(p.src.name.upper())
+        status = PASS
+        entry = {"column": p.src.name, "target_column": p.tgt.name, "source_type": _oracle_type(p),
+                 "target_type": p.tgt.type, "finding": finding, "message": msg, **info}
+        if finding == DEVIATION:
+            n_dev += 1
+            if acc is None:
+                status = FAIL
+            elif type_key(starrocks_column(p.tgt.name, acc.target_type, "YES")) == type_key(p.tgt):
+                n_acc += 1
+                entry["accepted"] = {"reason": acc.reason, "approved_by": acc.approved_by}
+            else:
+                status = FAIL
+                entry["message"] += f"; acceptance is for {acc.target_type} but target is {p.tgt.type}"
+        elif finding == DATA_LOSS:
+            n_loss += 1
+            status = FAIL
+        elif finding != NUMBER_FIT_OK:
+            status = WARN               # no data to profile, or unreadable target type
+        if acc is not None and finding != DEVIATION:
+            unused.append(p.src.name)
+        if finding != NUMBER_FIT_OK:
+            entry["status"] = status
+            findings.append(entry)
+        statuses.append(status)
+
+    msg = f"{len(pairs)} numeric columns, {n_dev} deviations ({n_acc} accepted), {n_loss} data loss"
+    n_warn = sum(1 for s in statuses if s == WARN)
+    if n_warn:
+        msg += f", {n_warn} not checked (no data or unknown target type)"
+    details: Dict[str, Any] = {"findings": findings, "accepted": n_acc}
+    if unused:
+        details["unused_acceptances"] = sorted(unused)
+    if to_profile and ctx.table.source_filter:
+        details["note"] = "profiled with source_filter: the full table may need more decimals"
+    return [CheckResult("number_fit", worst(statuses), msg, details)]
+
+
+def _oracle_type(p: ColumnPair) -> str:
+    c = p.src
+    if c.precision is None:
+        return c.type if c.scale is None else f"{c.type}(*,{c.scale})"
+    return f"{c.type}({c.precision},{c.scale or 0})"
+
+
+# =============================================================================================
+# L0 comments: Oracle table/column comments are carried over to Iceberg (WARN only)
+# =============================================================================================
+def _clip(text: str, n: int = 200) -> str:
+    return text if len(text) <= n else text[:n] + "..."
+
+
+def check_comments(ctx: Context) -> List[CheckResult]:
+    src = fetch_oracle_comments(ctx.src, ctx.table.source)
+    tgt = fetch_starrocks_comments(ctx.tgt, ctx.tgt_ref)
+    if not src.table and not any(src.columns.values()):
+        return [CheckResult("comments", SKIP, "no comments in Oracle")]
+    if tgt.table is None and tgt.columns is None:
+        return [CheckResult("comments", SKIP, "target does not expose comments")]
+
+    parts, details, warn = [], {}, False
+    if src.table and tgt.table is not None:
+        if not tgt.table:
+            parts.append("table comment missing")
+            details["table"] = {"status": "missing_in_target", "source": _clip(src.table)}
+            warn = True
+        elif tgt.table != src.table:
+            parts.append("table comment different")
+            details["table"] = {"status": "different", "source": _clip(src.table), "target": _clip(tgt.table)}
+            warn = True
+    elif src.table:
+        parts.append("table comment not checked (target does not expose it)")
+
+    if tgt.columns is None:
+        parts.append("column comments not checked (target does not expose them)")
+    else:
+        by_lower = {k.lower(): v for k, v in tgt.columns.items()}
+        missing, different, extra = [], [], []
+        n_src = 0
+        for p in ctx.schema.pairs:
+            s, t = src.columns.get(p.src.name, ""), by_lower.get(p.tgt.name.lower(), "")
+            n_src += bool(s)
+            if s and not t:
+                missing.append(p.src.name)
+            elif s and t != s:
+                different.append({"column": p.src.name, "source": _clip(s), "target": _clip(t)})
+            elif t and not s:
+                extra.append(p.src.name)
+        if n_src or extra:
+            parts.append(f"{len(missing)} of {n_src} column comments missing, {len(different)} different")
+        warn = warn or bool(missing or different)
+        details.update(missing_in_target=missing, different=different[:ctx.table.max_reported_diffs],
+                       extra_in_target=extra)
+    return [CheckResult("comments", WARN if warn else PASS, "; ".join(parts) or "comments match", details)]
 
 
 # =============================================================================================
@@ -538,6 +678,8 @@ def _custom_equal(a, b, rel_tol: float, abs_tol: float) -> bool:
 
 CHECKS: Dict[str, Callable[[Context], List[CheckResult]]] = {
     "schema": check_schema,
+    "number_fit": check_number_fit,
+    "comments": check_comments,
     "row_count": check_row_count,
     "partition_counts": check_partition_counts,
     "column_profile": check_column_profile,

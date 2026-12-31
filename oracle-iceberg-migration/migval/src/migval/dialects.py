@@ -85,6 +85,12 @@ class OracleDialect(Dialect):
     def trunc_date(self, expr, granularity):
         return f"TRUNC({expr}, '{_GRAN[granularity][0]}')"
 
+    def needed_scale(self, expr: str, max_scale: int) -> str:
+        """Largest number of decimals used by a NUMBER column, capped at max_scale + 1 ("more than")."""
+        whens = " ".join(f"WHEN {expr} = TRUNC({expr}, {k}) THEN {k}" for k in range(int(max_scale) + 1))
+        # the IS NULL branch matters: a NULL fails every = test and would land in ELSE
+        return f"MAX(CASE WHEN {expr} IS NULL THEN NULL {whens} ELSE {int(max_scale) + 1} END)"
+
 
 class StarRocksDialect(Dialect):
     name = "starrocks"

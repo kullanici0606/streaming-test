@@ -3,11 +3,12 @@ from decimal import Decimal
 
 import pytest
 
-from migval.config import ConfigError, Settings, TableConfig, load_config
+from migval.config import AcceptedType, ConfigError, Settings, TableConfig, load_config
 from migval.dialects import ORACLE, STARROCKS
 from migval.normalize import normalize, normalize_key, values_equal
-from migval.schema import (FAIL, PASS, WARN, ColumnPair, compatibility, match_columns, oracle_column,
-                           starrocks_column)
+from migval.schema import (DATA_LOSS, DEVIATION, FAIL, NO_DATA, NUMBER_FIT_OK, PASS, WARN, ColumnPair,
+                           compatibility, match_columns, normalize_comment, number_fit, oracle_column,
+                           parse_table_comment, starrocks_column, type_key)
 
 
 # ---------------------------------------------------------------- config
@@ -96,7 +97,8 @@ def scol(name, t):
     (ocol("A", "NUMBER", 12, 2), scol("a", "DECIMAL(12,1)"), FAIL),
     (ocol("A", "NUMBER", 12, 2), scol("a", "DECIMAL(11,2)"), FAIL),
     (ocol("A", "NUMBER", 12, 2), scol("a", "DOUBLE"), WARN),
-    (ocol("A", "NUMBER"), scol("a", "DECIMAL(38,10)"), WARN),
+    (ocol("A", "NUMBER"), scol("a", "DECIMAL(38,10)"), PASS),     # scale/range: number_fit
+    (ocol("A", "NUMBER"), scol("a", "DOUBLE"), WARN),
     (ocol("A", "DATE"), scol("a", "DATETIME"), PASS),
     (ocol("A", "DATE"), scol("a", "DATE"), WARN),
     (ocol("A", "TIMESTAMP(9)"), scol("a", "DATETIME"), WARN),
@@ -110,6 +112,118 @@ def scol(name, t):
 ])
 def test_compatibility(src, tgt, expected):
     assert compatibility(src, tgt)[0] == expected
+
+
+@pytest.mark.parametrize("type_str,expected", [
+    ("decimal(38,10)", ("decimal", 38, 10)),
+    ("DECIMAL(38, 10)", ("decimal", 38, 10)),
+    ("decimal128(38,10)", ("decimal", 38, 10)),
+    ("DECIMAL64(18, 2)", ("decimal", 18, 2)),
+    ("decimalv3(10,0)", ("decimal", 10, 0)),
+    ("bigint", ("bigint", None, None)),
+])
+def test_starrocks_decimal_spellings(type_str, expected):
+    c = scol("a", type_str)
+    assert type_key(c) == expected
+    assert c.kind == ("decimal" if expected[0] == "decimal" else "integer")
+
+
+# ---------------------------------------------------------------- number_fit rule
+def prof(min_, max_, scale=None, non_null=5):
+    return {"non_null": non_null, "min": Decimal(min_), "max": Decimal(max_), "scale": scale}
+
+
+@pytest.mark.parametrize("src,tgt,profile,expected", [
+    # declared NUMBER(p,s): the declared scale counts, no data needed
+    (ocol("A", "NUMBER", 10, 0), scol("a", "BIGINT"), None, NUMBER_FIT_OK),
+    (ocol("A", "NUMBER", 10, 0), scol("a", "DECIMAL(10,0)"), None, NUMBER_FIT_OK),
+    (ocol("A", "NUMBER", 10, 0), scol("a", "DECIMAL(38,10)"), None, DEVIATION),
+    (ocol("A", "NUMBER", 12, 2), scol("a", "DECIMAL(12,2)"), None, NUMBER_FIT_OK),
+    (ocol("A", "NUMBER", 12, 2), scol("a", "DECIMAL(38,2)"), None, NUMBER_FIT_OK),
+    (ocol("A", "NUMBER", 12, 2), scol("a", "DECIMAL(38,9)"), None, DEVIATION),
+    (ocol("A", "NUMBER", 12, 2), scol("a", "DECIMAL(12,1)"), None, DATA_LOSS),
+    (ocol("A", "NUMBER", 5, -2), scol("a", "DECIMAL(7,0)"), None, NUMBER_FIT_OK),
+    # plain NUMBER: decided by the data
+    (ocol("A", "NUMBER"), scol("a", "DECIMAL(38,10)"), prof(-5, 12312, 0), DEVIATION),    # Spark default
+    (ocol("A", "NUMBER"), scol("a", "DECIMAL(38,9)"), prof(-5, 12312, 0), DEVIATION),     # dlt default
+    (ocol("A", "NUMBER"), scol("a", "BIGINT"), prof(-5, 12312, 0), NUMBER_FIT_OK),
+    (ocol("A", "NUMBER"), scol("a", "DECIMAL(38,0)"), prof(-5, 12312, 0), NUMBER_FIT_OK),
+    (ocol("A", "NUMBER"), scol("a", "DECIMAL(38,2)"), prof("0.5", "99.25", 2), NUMBER_FIT_OK),
+    (ocol("A", "NUMBER"), scol("a", "DECIMAL(38,2)"), prof("0.5", "99.125", 3), DATA_LOSS),
+    (ocol("A", "NUMBER"), scol("a", "BIGINT"), prof("0.5", "99", 1), DATA_LOSS),
+    (ocol("A", "NUMBER"), scol("a", "DECIMAL(38,10)"), prof(0, 10 ** 28, 0), DATA_LOSS),   # 29 digits
+    (ocol("A", "NUMBER"), scol("a", "BIGINT"), prof(0, 2 ** 63, 0), DATA_LOSS),
+    (ocol("A", "NUMBER"), scol("a", "DECIMAL(38,10)"), prof("0.1", "0.0000000001", 10), NUMBER_FIT_OK),
+    (ocol("A", "NUMBER"), scol("a", "DECIMAL(38,10)"), prof(0, 0, None, non_null=0), NO_DATA),
+    # INTEGER / NUMBER(*,0): declared scale 0, data only needed for the range
+    (ocol("A", "NUMBER", None, 0), scol("a", "DECIMAL(38,10)"), prof(1, 9), DEVIATION),
+    (ocol("A", "NUMBER", None, 0), scol("a", "INT"), prof(1, 2 ** 31), DATA_LOSS),
+])
+def test_number_fit_rule(src, tgt, profile, expected):
+    assert number_fit(src, tgt, profile)[0] == expected
+
+
+def test_number_fit_messages():
+    finding, msg, info = number_fit(ocol("A", "NUMBER"), scol("a", "DECIMAL(38,10)"), prof(1, 9, 0))
+    assert msg == "uses 10 decimals, needs 0" and info["needed_scale"] == 0
+    finding, msg, _ = number_fit(ocol("A", "NUMBER"), scol("a", "DECIMAL(38,2)"), prof(1, 9, 3))
+    assert msg == "values have more than 2 decimals, DECIMAL(38,2) keeps 2"
+
+
+def test_needed_scale_sql():
+    sql = ORACLE.needed_scale('"X"', 2)
+    assert sql == ('MAX(CASE WHEN "X" IS NULL THEN NULL WHEN "X" = TRUNC("X", 0) THEN 0 '
+                   'WHEN "X" = TRUNC("X", 1) THEN 1 WHEN "X" = TRUNC("X", 2) THEN 2 ELSE 3 END)')
+
+
+# ---------------------------------------------------------------- accepted_types config
+CONN = """
+connections:
+  oracle: {dsn: d, user: u, password: p}
+  starrocks: {host: h, user: u, password: p, catalog: c}
+"""
+
+
+def test_accepted_types_parsed(tmp_path):
+    p = tmp_path / "c.yaml"
+    p.write_text(CONN + """
+tables:
+  - name: t
+    source: S.T
+    target: d.t
+    accepted_types:
+      order_id: {target_type: "decimal(38,10)", reason: "MIG-1", approved_by: jane}
+""")
+    a = load_config(str(p)).table("t").accepted_types
+    assert a == {"ORDER_ID": AcceptedType("decimal(38,10)", "MIG-1", "jane")}
+
+
+@pytest.mark.parametrize("entry,match", [
+    ('{target_type: "decimal(38,10)"}', "missing keys"),
+    ('{target_type: "decimal(38,10)", reason: ""}', "non-empty"),
+    ('{target_type: "decimal(38,10)", reason: r, aproved_by: x}', "unknown keys"),
+    ('"decimal(38,10)"', "expected"),
+])
+def test_accepted_types_invalid(tmp_path, entry, match):
+    p = tmp_path / "c.yaml"
+    p.write_text(CONN + f"""
+tables:
+  - {{name: t, source: S.T, target: d.t, accepted_types: {{X: {entry}}}}}
+""")
+    with pytest.raises(ConfigError, match=match):
+        load_config(str(p))
+
+
+def test_accepted_types_not_in_defaults(tmp_path):
+    p = tmp_path / "c.yaml"
+    p.write_text(CONN + """
+defaults:
+  accepted_types: {X: {target_type: "decimal(38,10)", reason: r}}
+tables:
+  - {name: t, source: S.T, target: d.t}
+""")
+    with pytest.raises(ConfigError, match="per table"):
+        load_config(str(p))
 
 
 def test_match_columns_mapping_and_exclusion():
@@ -143,3 +257,23 @@ def test_table_refs():
     assert ORACLE.table_ref("S.T", 100, 0.5) == "S.T SAMPLE (0.5) AS OF SCN 100"
     assert STARROCKS.table_ref("db.t", "ice", None) == "`ice`.`db`.`t`"
     assert STARROCKS.table_ref("c.db.t", "ice", 7) == "`c`.`db`.`t` FOR VERSION AS OF 7"
+
+
+# ---------------------------------------------------------------- comments
+def test_normalize_comment():
+    assert normalize_comment(None) == normalize_comment("") == normalize_comment("  ") == ""
+    assert normalize_comment(" Net amount\n   in EUR ") == "Net amount in EUR"
+
+
+@pytest.mark.parametrize("ddl,expected", [
+    ('CREATE TABLE `t` (\n  `id` bigint COMMENT "col"\n)\nCOMMENT "Orders"\nPROPERTIES ("location" = "s3://x");',
+     "Orders"),
+    ('CREATE TABLE `t` (\n  `id` bigint COMMENT "col"\n)\nCOMMENT "say \\"hi\\""\nPROPERTIES ("a" = "b");',
+     'say "hi"'),
+    ('CREATE TABLE `t` (\n  `id` bigint\n)\nPROPERTIES ("comment" = "From props", "location" = "s3://x");',
+     "From props"),
+    ('CREATE TABLE `t` (\n  `id` bigint COMMENT "only a column comment"\n)\nPROPERTIES ("location" = "s3://x");',
+     ""),
+])
+def test_parse_table_comment(ddl, expected):
+    assert parse_table_comment(ddl) == expected

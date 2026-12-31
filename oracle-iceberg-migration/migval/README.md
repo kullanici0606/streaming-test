@@ -39,7 +39,7 @@ Exit codes: `0` all checks PASS/WARN/SKIP · `1` at least one FAIL or ERROR (or 
 
 | Side | Privileges |
 |---|---|
-| Oracle | `SELECT` on the tables, `FLASHBACK` on the tables (for `AS OF SCN`), access to `ALL_TAB_COLUMNS`. Optional: `SELECT` on `V$DATABASE` or `EXECUTE` on `DBMS_FLASHBACK`, to capture the current SCN automatically. |
+| Oracle | `SELECT` on the tables, `FLASHBACK` on the tables (for `AS OF SCN`), access to `ALL_TAB_COLUMNS`, `ALL_TAB_COMMENTS` and `ALL_COL_COMMENTS`. Optional: `SELECT` on `V$DATABASE` or `EXECUTE` on `DBMS_FLASHBACK`, to capture the current SCN automatically. |
 | StarRocks | `USAGE` on the Iceberg external catalog, `SELECT` on the tables. |
 
 Pinning a snapshot (`snapshot_id`) uses `FOR VERSION AS OF`, which needs a StarRocks version with
@@ -51,6 +51,8 @@ current in StarRocks' metadata cache, and the run reports a `snapshot` WARN.
 | Check | SQL pushed down | Result |
 |---|---|---|
 | `schema` | `ALL_TAB_COLUMNS` / `DESC catalog.db.table` | Missing or extra columns, and per-column type compatibility (overflow, scale loss, `DATE`→`date`, truncation, …) |
+| `number_fit` | Declared `NUMBER(p,s)`: none. Plain `NUMBER`/`INTEGER`: one Oracle scan with non-null count, `MIN`, `MAX` and the largest number of decimals used | Target scale ≠ the scale the column needs. More decimals (e.g. `NUMBER(10)` → `decimal(38,10)`) FAIL unless listed in `accepted_types`. Fewer decimals, or values out of range, FAIL as data loss |
+| `comments` | `ALL_TAB_COMMENTS` / `ALL_COL_COMMENTS` vs `SHOW FULL COLUMNS` (column comments) and `SHOW CREATE TABLE` (table comment) | **WARN only**: Oracle comments missing in Iceberg, or different (whitespace runs are ignored). SKIP if Oracle has no comments or StarRocks exposes none |
 | `row_count` | `COUNT(*)` on both sides | Exact match |
 | `partition_counts` | `COUNT(*) GROUP BY TRUNC(col)` / `DATE_TRUNC` (or the raw value) | Per-partition differences |
 | `column_profile` | Per column: non-null count; numbers min/max/sum; strings character-length sum/min/max; timestamps min/max plus *day number* and *seconds-of-day* sums; binary byte length | Every differing metric |
@@ -83,6 +85,8 @@ rows are compared, both sides are normalised by the same Python code (`normalize
   equals a timestamp at midnight.
 - `NUMBER` values are compared as exact `Decimal`s. Only float/double columns use tolerances
   (`float_rel_tol`, `sum_rel_tol`, per column `float_columns`).
+- `NUMBER` values are equal regardless of scale (`1234` = `1234.0000000000`), so the value checks
+  never flag extra scale. `number_fit` reports it once per column, as a type finding.
 - Columns of unsupported types (`XMLTYPE`, `INTERVAL`, objects, …) produce a schema WARN and are left
   out of value checks. Verify them with `custom` checks.
 
@@ -111,6 +115,7 @@ rows are compared, both sides are normalised by the same Python code (`normalize
 | `empty_string_as_null` / `rtrim_char` | `true` / `true` | Normalisation rules |
 | `oracle_hint` | none | e.g. `PARALLEL(8)`, added to Oracle aggregate queries |
 | `max_metrics_per_query` | `400` | Splits very wide tables into several queries (Oracle allows max 1000 select items) |
+| `accepted_types` | `{}` | `ORACLE_COL: {target_type, reason, approved_by}`: accepts a `number_fit` deviation for exactly that Iceberg type (`DECIMAL(38, 10)` matches `decimal(38,10)`). Per table only, not in `defaults`. If the target type changes, the column FAILs again. Data loss is never accepted. |
 | `custom_checks` | `[]` | `{name, oracle_sql, starrocks_sql, tolerance}`. The SQL may use `{source}`/`{target}`; write literal braces as `{{ }}`. |
 
 `defaults:` at the top level applies to every table. Settings (`settings:`): `output_dir`,

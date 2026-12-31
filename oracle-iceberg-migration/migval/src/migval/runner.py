@@ -56,7 +56,7 @@ def validate_table(cfg: Config, table: TableConfig, src, tgt, only_checks: Optio
         return _finish(report, results)
 
     ctx = Context(table=table, settings=cfg.settings, src=src, tgt=tgt, src_ref=src_ref,
-                  tgt_ref=tgt_ref, schema=schema, scn=scn)
+                  tgt_ref=tgt_ref, schema=schema, scn=scn, checks=checks)
     try:
         for name in checks:
             log.info("[%s] running %s", table.name, name)
@@ -142,7 +142,8 @@ def render_markdown(report: Dict[str, Any]) -> str:
             msg = str(c["message"]).replace("|", "\\|")
             lines.append(f"| {c['check']} | {_ICON.get(c['status'], '')} {c['status']} | {c['seconds']} | {msg} |")
         for c in t["checks"]:
-            if c["status"] in (FAIL, WARN, ERROR) and c.get("details"):
+            # accepted deviations are shown even on PASS: they are the approval evidence for the ticket
+            if c.get("details") and (c["status"] in (FAIL, WARN, ERROR) or c["details"].get("accepted")):
                 d = {k: v for k, v in c["details"].items() if k != "columns"}
                 body = json.dumps(jsonable(d), indent=2, ensure_ascii=False)
                 if len(body) > 6000:

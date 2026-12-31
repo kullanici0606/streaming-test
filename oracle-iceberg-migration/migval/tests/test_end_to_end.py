@@ -7,10 +7,11 @@ import json
 import os
 import re
 import sqlite3
+from decimal import ROUND_DOWN, Decimal
 
 import pytest
 
-from migval.config import BucketSpec, Config, CustomCheck, OracleConn, PartitionSpec, Settings, StarRocksConn, TableConfig
+from migval.config import AcceptedType, BucketSpec, Config, CustomCheck, OracleConn, PartitionSpec, Settings, StarRocksConn, TableConfig
 from migval.connectors import Connector
 from migval.dialects import ORACLE, STARROCKS
 from migval.runner import exit_code, run
@@ -41,18 +42,34 @@ def make_rows(n=500):
     return rows
 
 
+def sql_trunc(x, k):
+    """Oracle TRUNC(n, k) for numbers; SQLite only has a 1-argument trunc()."""
+    if x is None:
+        return None
+    q = Decimal(repr(x) if isinstance(x, float) else x).quantize(Decimal(1).scaleb(-int(k)), rounding=ROUND_DOWN)
+    return float(q) if isinstance(x, float) else int(q)
+
+
 class FakeDB(Connector):
-    def __init__(self, dialect, ref, rows, meta, meta_marker):
+    def __init__(self, dialect, ref, rows, meta, meta_marker, canned=None):
         self.dialect, self.ref, self.meta, self.meta_marker = dialect, ref, meta, meta_marker
+        self.canned = canned or {}    # SQL marker -> (columns, rows) or an exception to raise
         self.db = sqlite3.connect(":memory:", check_same_thread=False)
         self.db.create_function("MOD", 2, lambda a, b: None if a is None else int(a) % int(b))
         self.db.create_function("CHAR_LENGTH", 1, lambda s: None if s is None else len(s))
-        self.db.execute("CREATE TABLE t (id INTEGER, amount REAL, name TEXT, code TEXT, rate REAL, region TEXT)")
-        self.db.executemany("INSERT INTO t VALUES (?,?,?,?,?,?)", rows)
+        self.db.create_function("TRUNC", 2, sql_trunc)
+        cols = [m[0].lower() for m in meta]
+        self.db.execute(f"CREATE TABLE t ({', '.join(cols)})")
+        self.db.executemany(f"INSERT INTO t VALUES ({', '.join('?' * len(cols))})", rows)
 
     def query(self, sql, params=None):
         if self.meta_marker in sql:
             return [], list(self.meta)
+        for marker, answer in self.canned.items():
+            if marker in sql:
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
         sql = sql.replace(self.ref, "t")
         sql = re.sub(r":\d+", "?", sql).replace("%s", "?")
         cur = self.db.execute(sql, list(params or []))
@@ -74,10 +91,44 @@ def make_cfg(tmp_path, **table_kw):
                   Settings(output_dir=str(tmp_path)), [t])
 
 
-def connect_factory(src_rows, tgt_rows):
+SR_FULL_COLUMNS = ["Field", "Type", "Collation", "Null", "Key", "Default", "Extra", "Privileges", "Comment"]
+
+
+def comment_answers(table_comment=None, col_comments=None, tgt_table_comment=None, tgt_col_comments=None,
+                    tgt_cols=None):
+    """Canned answers for the comment queries. Defaults: no comments anywhere."""
+    src = {"all_tab_comments": (["COMMENTS"], [(table_comment,)]),
+           "all_col_comments": (["COLUMN_NAME", "COMMENTS"], list((col_comments or {}).items()))}
+    names = [c[0] for c in (tgt_cols or TGT_COLS)]
+    tc = tgt_col_comments or {}
+    clause = f'\nCOMMENT "{tgt_table_comment}"' if tgt_table_comment else ""
+    tgt = {"SHOW FULL COLUMNS": (SR_FULL_COLUMNS, [(n, "x", "", "YES", "", None, "", "", tc.get(n, ""))
+                                                    for n in names]),
+           "SHOW CREATE TABLE": (["Table", "Create Table"],
+                                 [("orders", f"CREATE TABLE `orders` (\n  `id` bigint\n){clause}\n"
+                                             'PROPERTIES ("location" = "s3://b/orders");')])}
+    return src, tgt
+
+
+def connect_factory(src_rows, tgt_rows, src_cols=SRC_COLS, tgt_cols=TGT_COLS, comments=None):
     tgt_tbl = STARROCKS.table_ref("sales.orders", "ice", 99)
-    return lambda: (FakeDB(ORACLE, "SRC.ORDERS", src_rows, SRC_COLS, "all_tab_columns"),
-                    FakeDB(STARROCKS, tgt_tbl, tgt_rows, TGT_COLS, "DESC "))
+    src_c, tgt_c = comments or comment_answers(tgt_cols=tgt_cols)
+    return lambda: (FakeDB(ORACLE, "SRC.ORDERS", src_rows, src_cols, "all_tab_columns", src_c),
+                    FakeDB(STARROCKS, tgt_tbl, tgt_rows, tgt_cols, "DESC ", tgt_c))
+
+
+def with_types(cols, **types):
+    """Copy of a column metadata list with some types replaced: NAME=(type, precision, scale) or type."""
+    out = []
+    for c in cols:
+        new = types.get(c[0].upper())
+        if new is None:
+            out.append(c)
+        elif isinstance(new, tuple):
+            out.append((c[0], *new, *c[4:]))
+        else:
+            out.append((c[0], new, *c[2:]))
+    return out
 
 
 def checks_by_name(report):
@@ -93,6 +144,7 @@ def test_identical_tables_pass(tmp_path):
                                               "SELECT SUM(amount) FROM {target}")])
     report = run(cfg, connect=connect_factory(rows, tgt))
     by = checks_by_name(report)
+    assert by["comments"]["status"] == "SKIP"          # no comments in the fake Oracle table
     for name in ("schema", "row_count", "partition_counts", "column_profile", "bucket_fingerprint",
                  "row_diff", "target_pk_unique", "custom:total"):
         assert by[name]["status"] == "PASS", (name, by[name])
@@ -134,3 +186,129 @@ def test_float_tolerance(tmp_path):
     by = checks_by_name(report)
     assert by["column_profile"]["status"] == "PASS"
     assert by["row_diff"]["status"] == "PASS"
+
+
+# ---------------------------------------------------------------- number_fit
+PLAIN_ID = with_types(SRC_COLS, ID=("NUMBER", None, None))
+
+
+def number_fit_run(tmp_path, tgt_cols, src_cols=PLAIN_ID, rows=None, **table_kw):
+    rows = rows or make_rows(100)
+    cfg = make_cfg(tmp_path, bucket=BucketSpec(type="mod", column="ID", buckets=16), **table_kw)
+    report = run(cfg, connect=connect_factory(rows, rows, src_cols, tgt_cols))
+    return report, checks_by_name(report)
+
+
+def test_number_fit_existing_mappings_pass(tmp_path):
+    report, by = number_fit_run(tmp_path, TGT_COLS, src_cols=SRC_COLS)
+    assert by["number_fit"]["status"] == "PASS", by["number_fit"]
+    assert by["number_fit"]["details"]["findings"] == []
+
+
+@pytest.mark.parametrize("decimal_type", ["DECIMAL(38,10)", "DECIMAL(38,9)"])   # Spark, dlt defaults
+def test_number_fit_flags_excess_scale(tmp_path, decimal_type):
+    report, by = number_fit_run(tmp_path, with_types(TGT_COLS, ID=decimal_type))
+    nf = by["number_fit"]
+    assert nf["status"] == "FAIL"
+    [f] = nf["details"]["findings"]
+    assert (f["column"], f["finding"], f["needed_scale"]) == ("ID", "deviation", 0)
+    # the values are equal, so every value check still passes
+    for name in ("schema", "column_profile", "bucket_fingerprint", "row_diff"):
+        assert by[name]["status"] == "PASS", (name, by[name])
+    assert exit_code(report, fail_on_warn=False) == 1
+
+
+def test_number_fit_profiles_scale_with_nulls(tmp_path):
+    rows = [(r[0], None if r[0] % 5 == 0 else r[1], *r[2:]) for r in make_rows(100)]  # amounts: x.25/x.5/x.75
+    src = with_types(SRC_COLS, AMOUNT=("NUMBER", None, None))
+    report, by = number_fit_run(tmp_path, with_types(TGT_COLS, AMOUNT="DECIMAL(38,9)"), src_cols=src, rows=rows)
+    [f] = by["number_fit"]["details"]["findings"]
+    assert (f["column"], f["finding"], f["needed_scale"]) == ("AMOUNT", "deviation", 2)
+    report, by = number_fit_run(tmp_path, with_types(TGT_COLS, AMOUNT="DECIMAL(38,2)"), src_cols=src, rows=rows)
+    assert by["number_fit"]["status"] == "PASS", by["number_fit"]
+    report, by = number_fit_run(tmp_path, with_types(TGT_COLS, AMOUNT="DECIMAL(38,1)"), src_cols=src, rows=rows)
+    [f] = by["number_fit"]["details"]["findings"]
+    assert (f["finding"], f["status"]) == ("data_loss", "FAIL")
+
+
+def test_number_fit_accepted(tmp_path):
+    acc = {"ID": AcceptedType("DECIMAL(38, 10)", "MIG-123: consumers cast to bigint", "jane")}
+    report, by = number_fit_run(tmp_path, with_types(TGT_COLS, ID="decimal128(38,10)"), accepted_types=acc)
+    nf = by["number_fit"]
+    assert nf["status"] == "PASS", nf
+    assert nf["details"]["accepted"] == 1
+    assert nf["details"]["findings"][0]["accepted"]["reason"] == "MIG-123: consumers cast to bigint"
+    assert exit_code(report, fail_on_warn=False) == 0
+    with open(os.path.join(report["output_dir"], "report.md")) as fh:
+        assert "MIG-123: consumers cast to bigint" in fh.read()
+
+
+def test_number_fit_acceptance_for_other_type(tmp_path):
+    acc = {"ID": AcceptedType("decimal(38,10)", "old table", None),
+           "NAME": AcceptedType("decimal(38,2)", "stale entry", None)}
+    report, by = number_fit_run(tmp_path, with_types(TGT_COLS, ID="DECIMAL(38,6)"), accepted_types=acc)
+    nf = by["number_fit"]
+    assert nf["status"] == "FAIL"
+    assert "acceptance is for decimal(38,10) but target is DECIMAL(38,6)" in nf["details"]["findings"][0]["message"]
+    assert nf["details"]["unused_acceptances"] == ["NAME"]
+
+
+def test_schema_warns_on_plain_number_without_number_fit(tmp_path):
+    rows = make_rows(20)
+    cfg = make_cfg(tmp_path)
+    tgt = with_types(TGT_COLS, ID="DECIMAL(38,10)")
+    report = run(cfg, only_checks=["schema"], connect=connect_factory(rows, rows, PLAIN_ID, tgt))
+    by = checks_by_name(report)
+    assert "number_fit" not in by
+    assert by["schema"]["status"] == "WARN"
+    assert "number_fit is not run" in by["schema"]["details"]["issues"][0]["message"]
+
+
+# ---------------------------------------------------------------- comments
+def comments_run(tmp_path, comments, **table_kw):
+    rows = make_rows(20)
+    report = run(make_cfg(tmp_path, **table_kw), only_checks=["schema", "comments"],
+                 connect=connect_factory(rows, rows, comments=comments))
+    return report, checks_by_name(report)["comments"]
+
+
+ORA_COMMENTS = {"ID": "Order id", "AMOUNT": "Net amount\n in EUR", "NAME": "Customer name"}
+
+
+def test_comments_copied(tmp_path):
+    report, c = comments_run(tmp_path, comment_answers(
+        "Orders", ORA_COMMENTS, "Orders",
+        {"id": "Order id", "amount": "Net amount in EUR", "name": "Customer name", "rate": "extra"}))
+    assert c["status"] == "PASS", c
+    assert c["details"]["extra_in_target"] == ["RATE"]
+
+
+def test_comments_missing_and_different(tmp_path):
+    report, c = comments_run(tmp_path, comment_answers("Orders", ORA_COMMENTS, None, {"id": "Order ID"}))
+    assert c["status"] == "WARN"
+    assert c["message"] == "table comment missing; 2 of 3 column comments missing, 1 different"
+    assert c["details"]["missing_in_target"] == ["AMOUNT", "NAME"]
+    assert c["details"]["different"] == [{"column": "ID", "source": "Order id", "target": "Order ID"}]
+    assert exit_code(report, fail_on_warn=False) == 0
+    assert exit_code(report, fail_on_warn=True) == 1
+
+
+def test_comments_follow_column_map(tmp_path):
+    cols = [("order_no" if c[0] == "id" else c[0], *c[1:]) for c in TGT_COLS]
+    rows = make_rows(20)
+    cfg = make_cfg(tmp_path, column_map={"ID": "order_no"})
+    comments = comment_answers(None, {"ID": "Order id"}, None, {"order_no": "Order id"}, tgt_cols=cols)
+    report = run(cfg, only_checks=["schema", "comments"],
+                 connect=connect_factory(rows, rows, tgt_cols=cols, comments=comments))
+    assert checks_by_name(report)["comments"]["status"] == "PASS"
+
+
+def test_comments_target_not_exposed(tmp_path):
+    src, _ = comment_answers("Orders", ORA_COMMENTS)
+    tgt = {"SHOW FULL COLUMNS": RuntimeError("not supported"), "SHOW CREATE TABLE": RuntimeError("no")}
+    report, c = comments_run(tmp_path, (src, tgt))
+    assert (c["status"], c["message"]) == ("SKIP", "target does not expose comments")
+    tgt = {"SHOW FULL COLUMNS": (["Field", "Type"], [("id", "bigint")]),
+           "SHOW CREATE TABLE": RuntimeError("no")}
+    report, c = comments_run(tmp_path, (src, tgt))
+    assert c["status"] == "SKIP"

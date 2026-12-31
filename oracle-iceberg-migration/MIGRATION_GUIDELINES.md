@@ -34,6 +34,7 @@ Collect this before writing any DDL:
 - [ ] **Primary key / unique key.** No PK? Find a natural unique key, or agree on one with the owner.
       Row-level validation needs a key, so a table without one needs an explicit decision.
 - [ ] **Columns and types** (`ALL_TAB_COLUMNS`), including precision/scale and `CHAR` vs `BYTE`
+- [ ] **Table and column comments** (`ALL_TAB_COMMENTS`, `ALL_COL_COMMENTS`): make sure the loader copies them
       length semantics.
 - [ ] **Unusual types:** `NUMBER` without precision, `DATE`, `TIMESTAMP WITH (LOCAL) TIME ZONE`,
       `CHAR`/`NCHAR`, `CLOB`/`BLOB`/`LONG`, `RAW`, `XMLTYPE`, `INTERVAL`, `ROWID`, spatial or object types.
@@ -77,7 +78,7 @@ something else.
 | `NUMBER(p,0)`, 10 ≤ p ≤ 18 | `long` | |
 | `NUMBER(p,0)`, p > 18 | `decimal(p,0)` | `long` overflows above 9.22e18. |
 | `NUMBER(p,s)` | `decimal(p,s)` | Never use `double` for money or quantities. |
-| `NUMBER` (no precision) | `decimal(38,s)` with s chosen from **profiling the data** | The most dangerous type: Oracle stores up to 38 significant digits with any scale. Profile max scale and max integer digits before choosing. |
+| `NUMBER` (no precision) | `decimal(38,s)` with s chosen from **profiling the data** | The most dangerous type: Oracle stores up to 38 significant digits with any scale. Profile max scale and max integer digits before choosing. Load tools pick a scale without looking at the data (Spark JDBC: `decimal(38,10)`, dlt: `decimal(38,9)`); `migval number_fit` flags it. |
 | `FLOAT`, `BINARY_FLOAT`, `BINARY_DOUBLE` | `float` / `double` | Compare with a tolerance only. |
 | `DATE` | `timestamp` | **An Oracle `DATE` contains a time of day.** Mapping to `date` silently drops it. Use `date` only if you have proved all values are at midnight. |
 | `TIMESTAMP(n)` | `timestamp` | Iceberg stores microseconds. `TIMESTAMP(7..9)` loses nanoseconds. |
@@ -138,6 +139,8 @@ Run the levels from cheapest to most expensive, and drill down only where someth
 | Level | Check (`migval` name) | What it proves | Typical defect caught |
 |---|---|---|---|
 | L0 | `schema` | Every column exists with a compatible type, precision and scale | Dropped column, `DATE`→`date`, `NUMBER`→`double`, too-small decimal, too-short varchar |
+| L0 | `number_fit` | Each `NUMBER` keeps exactly the scale it needs: the declared scale, or for plain `NUMBER` the largest scale in the data; and the data fits the target range | Spark/dlt default `decimal(38,10)`/`decimal(38,9)` on whole numbers, rounding to too few decimals |
+| L0 | `comments` | Oracle table and column comments exist in Iceberg with the same text (WARN only) | Loader dropped the comments (Spark JDBC and dlt do not copy them) |
 | L1 | `row_count` | Same number of rows | Missing or duplicate load batch, wrong filter |
 | L1 | `partition_counts` | Same rows per day/month | Partial partition loads, time zone shift at day boundaries |
 | L2 | `column_profile` | Per column: non-null count, min/max/sum (numbers), character-length stats (strings), min/max plus day/second checksums (timestamps) | Truncation, rounding, NULL/`''` problems, time loss, charset damage |
@@ -156,7 +159,9 @@ the actual rows into Python and normalises both sides with the same code.
 
 A table is accepted when **all** of the following hold:
 
-1. **Schema:** no FAIL. Each WARN is either fixed or documented and approved in the ticket.
+1. **Schema:** no FAIL in `schema` or `number_fit`. Each WARN is either fixed or documented and approved
+   in the ticket. A numeric scale deviation is approved by an `accepted_types` entry (exact target type,
+   reason, approver), which the report shows as evidence.
 2. **Counts:** total and per-partition row counts match **exactly**.
 3. **Profiles and fingerprints:** match exactly. Float columns may differ only within the configured
    tolerance (default relative 1e-9 per value, 1e-6 for sums).

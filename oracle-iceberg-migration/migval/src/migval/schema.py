@@ -1,12 +1,17 @@
 """Schema discovery, type classification, Oracle->Iceberg compatibility rules and column pairing."""
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from decimal import Decimal
+from typing import Any, Dict, List, Optional, Tuple
 
 from .config import TableConfig
 from .dialects import ORACLE, STARROCKS
+from .normalize import as_number
+
+log = logging.getLogger(__name__)
 
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
 
@@ -76,7 +81,8 @@ def oracle_column(name, data_type, precision, scale, char_length, nullable) -> C
     return col
 
 
-_SR_TYPE_RE = re.compile(r"^([a-z_ ]+?)\s*(?:\((\d+)(?:\s*,\s*(\d+))?\))?$")
+_SR_TYPE_RE = re.compile(r"^([a-z][a-z0-9_ ]*?)\s*(?:\((\d+)(?:\s*,\s*(\d+))?\))?$")
+_SR_DECIMAL_RE = re.compile(r"^decimal(?:v?\d+)?$")   # decimal, decimal32/64/128, decimalv2/v3
 
 
 def classify_starrocks(base: str) -> str:
@@ -104,6 +110,8 @@ def starrocks_column(name, type_str, null) -> Column:
     m = _SR_TYPE_RE.match(t)
     if m:
         base, p, s = m.group(1).strip(), _int(m.group(2)), _int(m.group(3))
+        if _SR_DECIMAL_RE.match(base):
+            base = "decimal"
     else:  # array<...>, map<...>, struct<...>
         base, p, s = t, None, None
     col = Column(name=name, type=str(type_str), base=base, nullable=str(null).upper() != "NO")
@@ -132,6 +140,67 @@ def fetch_starrocks_columns(conn, target_ref: str) -> List[Column]:
     if not rows:
         raise RuntimeError(f"StarRocks table {target_ref} not found")
     return [starrocks_column(r[0], r[1], r[2]) for r in rows]
+
+
+# --- comments ---------------------------------------------------------------------------------------
+@dataclass
+class Comments:
+    table: Optional[str]                 # None: not available from this engine
+    columns: Optional[Dict[str, str]]    # column name -> comment ('' when empty); None: not available
+
+
+def normalize_comment(text: Any) -> str:
+    """None and '' are the same; whitespace runs (including newlines) collapse to one space."""
+    return " ".join(str(text).split()) if text is not None else ""
+
+
+def fetch_oracle_comments(conn, source: str) -> Comments:
+    owner, table = (p.strip('"').upper() for p in source.split(".", 1))
+    _, rows = conn.query("SELECT comments FROM all_tab_comments WHERE owner = :1 AND table_name = :2",
+                         [owner, table])
+    _, col_rows = conn.query("SELECT column_name, comments FROM all_col_comments "
+                             "WHERE owner = :1 AND table_name = :2", [owner, table])
+    return Comments(table=normalize_comment(rows[0][0]) if rows else "",
+                    columns={name: normalize_comment(c) for name, c in col_rows})
+
+
+_SR_STRING = r"(['\"])((?:\\.|(?!\1).)*)\1"
+_SR_TABLE_COMMENT_RE = re.compile(r"^\s*COMMENT\s*" + _SR_STRING, re.I | re.M | re.S)
+_SR_PROP_COMMENT_RE = re.compile(r"(['\"])comment\1\s*=\s*" + _SR_STRING.replace("\\1", "\\2"), re.I | re.S)
+
+
+def _unescape(s: str) -> str:
+    return re.sub(r"\\(.)", r"\1", s)
+
+
+def parse_table_comment(create_sql: str) -> str:
+    """Table comment from SHOW CREATE TABLE: a COMMENT clause or a "comment" property after the column list."""
+    end = create_sql.find("\n)")                     # the column list ends at a line starting with ')'
+    tail = create_sql[end + 2:] if end >= 0 else create_sql
+    m = _SR_TABLE_COMMENT_RE.search(tail)
+    if m:
+        return normalize_comment(_unescape(m.group(2)))
+    m = _SR_PROP_COMMENT_RE.search(tail)
+    return normalize_comment(_unescape(m.group(3))) if m else ""
+
+
+def fetch_starrocks_comments(conn, target_ref: str) -> Comments:
+    ref = target_ref.split(" FOR VERSION")[0]
+    columns = table = None
+    try:
+        cols, rows = conn.query(f"SHOW FULL COLUMNS FROM {ref}")
+        idx = {c.lower(): i for i, c in enumerate(cols)}
+        if "comment" in idx:
+            columns = {r[idx.get("field", 0)]: normalize_comment(r[idx["comment"]]) for r in rows}
+    except Exception as exc:  # older versions / catalogs without comment support
+        log.warning("SHOW FULL COLUMNS failed on %s: %s", ref, exc)
+    try:
+        _, rows = conn.query(f"SHOW CREATE TABLE {ref}")
+        if rows:
+            table = parse_table_comment(str(rows[0][-1]))
+    except Exception as exc:
+        log.warning("SHOW CREATE TABLE failed on %s: %s", ref, exc)
+    return Comments(table=table, columns=columns)
 
 
 _INT_DIGITS = {"tinyint": 2, "smallint": 4, "int": 9, "integer": 9, "bigint": 18, "largeint": 38}
@@ -163,7 +232,9 @@ def compatibility(src: Column, tgt: Column) -> Tuple[str, str]:
 
     if sk == "decimal":
         if src.precision is None:
-            if tk in ("decimal", "integer", "float"):
+            if tk in ("decimal", "integer"):
+                return PASS, ""      # scale and range are checked against the data by number_fit
+            if tk == "float":
                 return WARN, (f"Oracle NUMBER without precision mapped to {tgt.type}; "
                               "profile/fingerprint checks must confirm no rounding")
             return FAIL, f"NUMBER mapped to {tgt.type}"
@@ -213,6 +284,80 @@ def compatibility(src: Column, tgt: Column) -> Tuple[str, str]:
         return FAIL, f"{src.type} mapped to {tgt.type}"
 
     return FAIL, f"unhandled mapping {src.type} -> {tgt.type}"
+
+
+# --- number_fit: the target scale must equal the scale the Oracle NUMBER needs ---------------------
+NUMBER_FIT_OK, DEVIATION, DATA_LOSS, NO_DATA, UNKNOWN_TARGET = "ok", "deviation", "data_loss", "no_data", "unknown"
+
+_INT_RANGE = {"tinyint": 7, "smallint": 15, "int": 31, "integer": 31, "bigint": 63, "largeint": 127}
+
+
+def number_fit_applies(src: Column, tgt: Column) -> bool:
+    """Oracle NUMBER (any precision) stored as an integer or decimal type. Floats keep the schema rules."""
+    return src.base == "NUMBER" and tgt.kind in ("integer", "decimal")
+
+
+def needs_profile(src: Column) -> bool:
+    """Plain NUMBER, INTEGER, NUMBER(*,s): no declared precision, so the range (and maybe the scale) comes from the data."""
+    return src.precision is None
+
+
+def target_scale(tgt: Column) -> Optional[int]:
+    if tgt.kind == "integer":
+        return 0
+    if tgt.precision is None:
+        return None              # e.g. a type spelling we could not parse
+    return tgt.scale or 0
+
+
+def type_key(col: Column) -> Tuple[str, Optional[int], Optional[int]]:
+    """Identity of a StarRocks type for comparing an accepted_types entry with the actual type."""
+    if col.kind == "decimal":
+        return "decimal", col.precision, col.scale or 0
+    return col.base, col.precision, col.scale
+
+
+def _fits(tgt: Column, lo: Decimal, hi: Decimal) -> bool:
+    if tgt.kind == "integer":
+        bits = _INT_RANGE.get(tgt.base, 63)
+        return -(2 ** bits) <= lo and hi <= 2 ** bits - 1
+    limit = Decimal(10) ** (tgt.precision - (tgt.scale or 0))
+    return abs(lo) < limit and abs(hi) < limit
+
+
+def number_fit(src: Column, tgt: Column, profile: Optional[Dict[str, Any]] = None) -> Tuple[str, str, Dict[str, Any]]:
+    """Return (finding, message, info) for one NUMBER column.
+
+    ``profile`` is required when ``needs_profile(src)``: {"non_null", "min", "max", "scale"}, where
+    "scale" is the largest number of decimals in the data (target scale + 1 means "more than that"),
+    or None when the declared scale is used.
+    """
+    ts = target_scale(tgt)
+    info: Dict[str, Any] = {"target_scale": ts}
+    if ts is None:
+        return UNKNOWN_TARGET, f"cannot read the scale of target type {tgt.type}", info
+    declared = None if src.scale is None else max(src.scale, 0)
+    if needs_profile(src):
+        if profile is None:
+            raise ValueError(f"number_fit needs a data profile for {src.name}")
+        if not profile.get("non_null"):
+            return NO_DATA, "no non-null values to profile", info
+        lo, hi = as_number(profile["min"]), as_number(profile["max"])
+        needed = declared if declared is not None else int(profile["scale"])
+        info.update(needed_scale=needed, min=lo, max=hi)
+        if needed > ts:
+            what = f"more than {ts}" if declared is None and needed == ts + 1 else str(needed)
+            return DATA_LOSS, f"values have {what} decimals, {tgt.type} keeps {ts}", info
+        if not _fits(tgt, lo, hi):
+            return DATA_LOSS, f"values from {lo} to {hi} do not fit {tgt.type}", info
+    else:
+        needed = declared or 0
+        info["needed_scale"] = needed
+        if needed > ts:
+            return DATA_LOSS, f"scale loss: {src.type}({src.precision},{src.scale}) -> {tgt.type}", info
+    if ts > needed:
+        return DEVIATION, f"uses {ts} decimals, needs {needed}", info
+    return NUMBER_FIT_OK, "", info
 
 
 @dataclass

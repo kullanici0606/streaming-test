@@ -51,6 +51,11 @@ tables:
       CUST_NO: customer_id
     float_columns:                        # optional per-column relative tolerance
       DISCOUNT_RATE: 1.0e-7
+    accepted_types:                       # approved number_fit deviations (exact target type + reason)
+      LEGACY_AMOUNT:
+        target_type: "decimal(38,10)"
+        reason: "MIG-123: Spark default scale; consumers read it through a view with CAST"
+        approved_by: "data owner"
     custom_checks:
       - name: revenue_2025
         oracle_sql: >-
@@ -88,4 +93,4 @@ tables:
     source_filter: "event_ts >= TIMESTAMP '2026-12-01 00:00:00' AND event_ts < TIMESTAMP '2026-12-28 00:00:00'"
     target_filter: "event_ts >= '2026-12-01 00:00:00' AND event_ts < '2026-12-28 00:00:00'"
     partition: {column: EVENT_TS, granularity: day}
-    checks: [schema, row_count, partition_counts, bucket_fingerprint, row_diff, target_pk_unique]
+    checks: [schema, number_fit, comments, row_count, partition_counts, bucket_fingerprint, row_diff, target_pk_unique]

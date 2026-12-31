@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass, field, fields
+from dataclasses import MISSING, dataclass, field, fields
 from typing import Any, Dict, List, Optional
 
 import yaml
 
 ALL_CHECKS = [
     "schema",
+    "number_fit",
+    "comments",
     "row_count",
     "partition_counts",
     "column_profile",
@@ -48,6 +50,9 @@ def _build(cls, data: Dict[str, Any], where: str):
     unknown = set(data) - known
     if unknown:
         raise ConfigError(f"{where}: unknown keys {sorted(unknown)}")
+    missing = {f.name for f in fields(cls) if f.default is MISSING and f.default_factory is MISSING} - set(data)
+    if missing:
+        raise ConfigError(f"{where}: missing keys {sorted(missing)}")
     return cls(**data)
 
 
@@ -94,6 +99,17 @@ class CustomCheck:
 
 
 @dataclass
+class AcceptedType:
+    target_type: str                 # exact Iceberg type the acceptance is for, e.g. "decimal(38,10)"
+    reason: str                      # why it is acceptable (ticket reference), shown in the report
+    approved_by: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if not str(self.target_type or "").strip() or not str(self.reason or "").strip():
+            raise ConfigError("accepted_types entries need a non-empty target_type and reason")
+
+
+@dataclass
 class TableConfig:
     name: str
     source: str                      # OWNER.TABLE in Oracle
@@ -121,12 +137,14 @@ class TableConfig:
     oracle_hint: Optional[str] = None  # e.g. "PARALLEL(8)"
     max_metrics_per_query: int = 400
     custom_checks: List[CustomCheck] = field(default_factory=list)
+    accepted_types: Dict[str, AcceptedType] = field(default_factory=dict)  # ORACLE_COL -> accepted type
 
     def __post_init__(self) -> None:
         self.primary_key = [c.upper() for c in self.primary_key]
         self.exclude_columns = [c.upper() for c in self.exclude_columns]
         self.column_map = {k.upper(): v for k, v in self.column_map.items()}
         self.float_columns = {k.upper(): float(v) for k, v in self.float_columns.items()}
+        self.accepted_types = {k.upper(): v for k, v in self.accepted_types.items()}
         bad = set(self.checks) - set(ALL_CHECKS)
         if bad:
             raise ConfigError(f"table {self.name}: unknown checks {sorted(bad)}")
@@ -172,6 +190,14 @@ def _table_from_dict(raw: Dict[str, Any]) -> TableConfig:
     data["custom_checks"] = [
         _build(CustomCheck, c, where + ".custom_checks") for c in data.get("custom_checks") or []
     ]
+    accepted = data.get("accepted_types") or {}
+    if not isinstance(accepted, dict):
+        raise ConfigError(f"{where}.accepted_types: expected a mapping COLUMN -> {{target_type, reason}}")
+    data["accepted_types"] = {}
+    for col, a in accepted.items():
+        if not isinstance(a, dict):
+            raise ConfigError(f"{where}.accepted_types.{col}: expected {{target_type, reason, approved_by}}")
+        data["accepted_types"][col] = _build(AcceptedType, a, f"{where}.accepted_types.{col}")
     return _build(TableConfig, data, where)
 
 
@@ -183,6 +209,8 @@ def load_config(path: str) -> Config:
     if "oracle" not in conns or "starrocks" not in conns:
         raise ConfigError("connections.oracle and connections.starrocks are required")
     defaults = raw.get("defaults") or {}
+    if "accepted_types" in defaults:
+        raise ConfigError("accepted_types must be set per table, not in defaults")
     tables = []
     for t in raw.get("tables") or []:
         merged = {**defaults, **t}
