@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "migval-agent"
+version = "0.1.0"
+description = "LLM agent that discovers tables over MCP, writes migval configs and runs migval"
+requires-python = ">=3.10"
+dependencies = [
+    "migval",
+    "openai>=1.40",
+    "mcp>=2.4,<3",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[tool.uv.sources]
+migval = { path = "../migval", editable = true }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "../migval/src"]

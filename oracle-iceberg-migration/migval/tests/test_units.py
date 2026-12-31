@@ -277,3 +277,49 @@ def test_normalize_comment():
 ])
 def test_parse_table_comment(ddl, expected):
     assert parse_table_comment(ddl) == expected
+
+
+# ---------------------------------------------------------------- include: one file per table
+def write_layout(tmp_path, tables):
+    (tmp_path / "tables.d").mkdir()
+    (tmp_path / "migval.yaml").write_text(CONN + """
+defaults: {row_compare: sample, bucket: {buckets: 64}}
+include: ["tables.d/*.yaml"]
+tables:
+  - {name: inline, source: S.INLINE, target: d.inline}
+""")
+    for fname, body in tables.items():
+        (tmp_path / "tables.d" / fname).write_text(body)
+    return str(tmp_path / "migval.yaml")
+
+
+def test_include_table_files(tmp_path):
+    path = write_layout(tmp_path, {
+        "orders.yaml": "{name: orders, source: S.ORDERS, target: d.orders, bucket: {type: mod}}",
+        "customers.yaml": "{name: customers, source: S.CUST, target: d.cust, row_compare: full}",
+    })
+    cfg = load_config(path)
+    assert [t.name for t in cfg.tables] == ["inline", "customers", "orders"]   # inline, then sorted files
+    orders = cfg.table("orders")
+    assert orders.row_compare == "sample" and orders.bucket.type == "mod" and orders.bucket.buckets == 64
+    assert cfg.table("customers").row_compare == "full"
+
+
+def test_include_errors_name_the_file(tmp_path):
+    path = write_layout(tmp_path, {"orders.yaml": "{name: orders, source: S.ORDERS, target: d.o, primay_key: [ID]}"})
+    with pytest.raises(ConfigError, match=r"tables.d/orders.yaml: table orders: unknown keys"):
+        load_config(path)
+
+
+def test_include_duplicate_names(tmp_path):
+    path = write_layout(tmp_path, {"a.yaml": "{name: inline, source: S.A, target: d.a}"})
+    with pytest.raises(ConfigError, match=r"'inline' is used twice \(migval.yaml and tables.d/a.yaml\)"):
+        load_config(path)
+
+
+def test_parse_table_alone():
+    from migval.config import parse_table
+    t = parse_table({"name": "t", "source": "S.T", "target": "d.t"}, {"row_compare": "none"})
+    assert t.row_compare == "none"
+    with pytest.raises(ConfigError, match="x.yaml: expected a mapping"):
+        parse_table(["not", "a", "mapping"], where="x.yaml")

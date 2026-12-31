@@ -1,6 +1,7 @@
 """Configuration loading: YAML file with ${ENV_VAR} interpolation, table defaults merged per table."""
 from __future__ import annotations
 
+import glob
 import os
 import re
 from dataclasses import MISSING, dataclass, field, fields
@@ -201,26 +202,53 @@ def _table_from_dict(raw: Dict[str, Any]) -> TableConfig:
     return _build(TableConfig, data, where)
 
 
-def load_config(path: str) -> Config:
+def parse_table(raw: Any, defaults: Optional[Dict[str, Any]] = None, where: Optional[str] = None) -> TableConfig:
+    """Validate one table entry (a ``tables:`` item or an included file) with the defaults applied."""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where or 'table'}: expected a mapping of table settings")
+    defaults = defaults or {}
+    merged = {**defaults, **raw}
+    for nested in ("bucket", "partition"):
+        if isinstance(defaults.get(nested), dict) and isinstance(raw.get(nested), dict):
+            merged[nested] = {**defaults[nested], **raw[nested]}
+    try:
+        return _table_from_dict(merged)
+    except ConfigError as exc:
+        if where:
+            raise ConfigError(f"{where}: {exc}") from None
+        raise
+
+
+def _load_yaml(path: str) -> Any:
     with open(path, encoding="utf-8") as fh:
-        raw = yaml.safe_load(fh) or {}
-    raw = _interpolate(raw)
+        return _interpolate(yaml.safe_load(fh))
+
+
+def load_config(path: str) -> Config:
+    raw = _load_yaml(path) or {}
     conns = raw.get("connections") or {}
     if "oracle" not in conns or "starrocks" not in conns:
         raise ConfigError("connections.oracle and connections.starrocks are required")
     defaults = raw.get("defaults") or {}
     if "accepted_types" in defaults:
         raise ConfigError("accepted_types must be set per table, not in defaults")
-    tables = []
-    for t in raw.get("tables") or []:
-        merged = {**defaults, **t}
-        for nested in ("bucket", "partition"):
-            if isinstance(defaults.get(nested), dict) and isinstance(t.get(nested), dict):
-                merged[nested] = {**defaults[nested], **t[nested]}
-        tables.append(_table_from_dict(merged))
-    names = [t.name for t in tables]
-    if len(names) != len(set(names)):
-        raise ConfigError("table names must be unique")
+    tables, origin = [], {}
+    entries = [(t, None) for t in raw.get("tables") or []]
+    # include: one table per file, e.g. ["tables.d/*.yaml"], relative to this file
+    includes = raw.get("include") or []
+    if isinstance(includes, str):
+        includes = [includes]
+    base = os.path.dirname(os.path.abspath(path))
+    for pattern in includes:
+        for f in sorted(glob.glob(os.path.join(base, str(pattern)))):
+            entries.append((_load_yaml(f), os.path.relpath(f, base)))
+    for t, src in entries:
+        table = parse_table(t, defaults, src)
+        if table.name in origin:
+            first = origin[table.name] or os.path.basename(path)
+            raise ConfigError(f"table name {table.name!r} is used twice ({first} and {src or os.path.basename(path)})")
+        origin[table.name] = src
+        tables.append(table)
     return Config(
         oracle=_build(OracleConn, conns["oracle"], "connections.oracle"),
         starrocks=_build(StarRocksConn, conns["starrocks"], "connections.starrocks"),

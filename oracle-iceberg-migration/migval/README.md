@@ -90,6 +90,28 @@ rows are compared, both sides are normalised by the same Python code (`normalize
 - Columns of unsupported types (`XMLTYPE`, `INTERVAL`, objects, …) produce a schema WARN and are left
   out of value checks. Verify them with `custom` checks.
 
+## Config layout
+
+Either one file with a `tables:` list (as in `config/tables.example.yaml`), or one file per table:
+
+```yaml
+# config/migval.yaml: connections, settings, defaults
+connections: {...}
+defaults: {row_compare: bucketed}
+include: ["tables.d/*.yaml"]        # relative to this file, loaded in sorted order
+```
+
+```yaml
+# config/tables.d/orders.yaml: the same keys as one `tables:` entry
+name: orders
+source: SALES.ORDERS
+target: sales.orders
+primary_key: [ORDER_ID]
+```
+
+`migval run -c config/migval.yaml` loads both (inline `tables:` first). Errors name the file, and a
+table name used twice is an error. `migval-agent` (in `../migval-agent`) writes this layout.
+
 ## Configuration reference (per table)
 
 | Key | Default | Meaning |
