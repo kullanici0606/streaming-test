@@ -312,3 +312,18 @@ def test_comments_target_not_exposed(tmp_path):
            "SHOW CREATE TABLE": RuntimeError("no")}
     report, c = comments_run(tmp_path, (src, tgt))
     assert c["status"] == "SKIP"
+
+
+# ---------------------------------------------------------------- ignore_target_columns
+def test_dlt_columns_ignored(tmp_path):
+    rows = make_rows(30)
+    tgt_cols = TGT_COLS + [("_dlt_load_id", "VARCHAR(65533)", "NO"), ("_dlt_id", "VARCHAR(65533)", "NO")]
+    tgt_rows = [r + ("1767000000.123", f"id{r[0]}") for r in rows]
+    for ignore, expected in (([], "WARN"), (["_dlt_*"], "PASS")):
+        report = run(make_cfg(tmp_path, ignore_target_columns=ignore, row_compare="full"),
+                     connect=connect_factory(rows, tgt_rows, tgt_cols=tgt_cols))
+        by = checks_by_name(report)
+        assert by["schema"]["status"] == expected, by["schema"]
+        assert by["row_diff"]["status"] == "PASS" and by["column_profile"]["status"] == "PASS"
+    assert by["schema"]["details"]["ignored_in_target"] == ["_dlt_load_id", "_dlt_id"]
+    assert "2 ignored in target (_dlt_load_id, _dlt_id)" in by["schema"]["message"]

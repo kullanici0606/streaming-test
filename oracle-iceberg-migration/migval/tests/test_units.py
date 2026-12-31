@@ -240,6 +240,17 @@ def test_match_columns_mapping_and_exclusion():
     assert m.excluded == ["JUNK"]
 
 
+def test_ignore_target_columns():
+    t = TableConfig(name="t", source="S.T", target="d.t", ignore_target_columns=["_DLT_*", "etl_ts"])
+    src = [ocol("ID", "NUMBER", 10, 0)]
+    tgt = [scol("id", "BIGINT"), scol("_dlt_load_id", "VARCHAR(65533)"), scol("_dlt_id", "VARCHAR(65533)"),
+           scol("ETL_TS", "DATETIME"), scol("surprise", "INT")]
+    m = match_columns(t, src, tgt)
+    assert m.ignored_in_target == ["_dlt_load_id", "_dlt_id", "ETL_TS"]
+    assert m.extra_in_target == ["surprise"]           # anything else is still reported
+    assert [p.tgt.name for p in m.pairs] == ["id"]
+
+
 # ---------------------------------------------------------------- SQL expressions
 def test_expressions():
     pair = ColumnPair(ocol("CODE", "CHAR", length=5), scol("code", "VARCHAR(5)"), rtrim=True, empty_as_null=True)

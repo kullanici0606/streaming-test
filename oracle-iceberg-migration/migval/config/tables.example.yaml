@@ -26,6 +26,7 @@ defaults:
   use_flashback: true                     # read Oracle AS OF SCN (current SCN if scn not set)
   empty_string_as_null: true              # target '' is treated as NULL (Oracle semantics)
   rtrim_char: true                        # trailing spaces of CHAR/NCHAR are ignored
+  ignore_target_columns: ["_dlt_*"]       # columns added by the loader (dlt), absent in Oracle
   row_compare: bucketed                   # bucketed | sample | full | none
   max_drilldown_buckets: 20
   max_reported_diffs: 50

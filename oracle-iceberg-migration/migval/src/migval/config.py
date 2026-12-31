@@ -118,6 +118,7 @@ class TableConfig:
     primary_key: List[str] = field(default_factory=list)   # Oracle column names
     checks: List[str] = field(default_factory=lambda: list(ALL_CHECKS))
     exclude_columns: List[str] = field(default_factory=list)
+    ignore_target_columns: List[str] = field(default_factory=list)  # Iceberg-only columns (glob), e.g. _dlt_*
     column_map: Dict[str, str] = field(default_factory=dict)  # ORACLE_COL -> target_col
     float_columns: Dict[str, float] = field(default_factory=dict)  # extra per-column rel tolerance
     partition: Optional[PartitionSpec] = None

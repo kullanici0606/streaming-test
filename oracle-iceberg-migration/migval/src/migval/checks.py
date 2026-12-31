@@ -137,10 +137,13 @@ def check_schema(ctx: Context) -> List[CheckResult]:
     n_warn = sum(1 for c in columns if c["status"] == WARN)
     msg = (f"{len(sm.pairs)} columns matched, {n_fail} incompatible, {n_warn} warnings, "
            f"{len(sm.missing_in_target)} missing in target, {len(sm.extra_in_target)} extra in target")
+    if sm.ignored_in_target:
+        msg += f", {len(sm.ignored_in_target)} ignored in target ({', '.join(sm.ignored_in_target[:5])})"
     return [CheckResult("schema", status, msg, {
         "missing_in_target": sm.missing_in_target,
         "extra_in_target": sm.extra_in_target,
         "excluded": sm.excluded,
+        "ignored_in_target": sm.ignored_in_target,
         "issues": [c for c in columns if c["status"] != PASS],
         "columns": columns,
     })]

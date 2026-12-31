@@ -45,6 +45,9 @@ Rules for a table config (keep files minimal: leave out keys that equal the defa
 - row_compare: full when the table has at most 2,000,000 rows; otherwise leave the default (bucketed).
 - exclude_columns: only for Oracle columns that are deliberately not migrated (ROWID, UROWID, LONG ...),
   and mention each one in your summary because it needs reviewer approval.
+- ignore_target_columns: Iceberg-only columns added by the loader (e.g. _dlt_load_id, _dlt_id). Check
+  validate_config / the defaults first; add them per table only if the defaults do not cover them.
+  Never use it to hide a column that is missing from the Oracle side or misnamed.
 - Never write connections, passwords, accepted_types, scn or snapshot_id. Humans decide those. When a
   number_fit deviation could be acceptable, explain it and leave the decision to the human.
 - Do not set tolerances (float_columns) or custom_checks unless the user asks for them.

@@ -125,6 +125,7 @@ table name used twice is an error. `migval-agent` (in `../migval-agent`) writes 
 | `use_flashback` | `true` | Set to `false` if flashback is unavailable (then freeze writes instead) |
 | `snapshot_id` | none | Iceberg snapshot to validate |
 | `exclude_columns` | `[]` | Oracle columns to skip (needs reviewer approval) |
+| `ignore_target_columns` | `[]` | Iceberg-only columns added by the loader, e.g. `[_dlt_load_id, _dlt_id]` or `["_dlt_*"]` (case-insensitive `*` patterns). They are not reported as extra columns, are listed under `ignored_in_target` in the schema details, and are never compared. Usually set in `defaults:`. Columns that exist in Oracle are not affected: use `exclude_columns` for those. |
 | `column_map` | `{}` | `ORACLE_COL: iceberg_col` for renamed columns (otherwise case-insensitive match) |
 | `float_columns` | `{}` | `COL: rel_tolerance` overrides |
 | `partition` | none | `{column, granularity: day/month/year/value}` |

@@ -1,9 +1,10 @@
 """Schema discovery, type classification, Oracle->Iceberg compatibility rules and column pairing."""
 from __future__ import annotations
 
+import fnmatch
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -429,6 +430,7 @@ class SchemaMatch:
     missing_in_target: List[str]
     extra_in_target: List[str]
     excluded: List[str]
+    ignored_in_target: List[str] = field(default_factory=list)   # skipped by ignore_target_columns
 
 
 def match_columns(table: TableConfig, src_cols: List[Column], tgt_cols: List[Column]) -> SchemaMatch:
@@ -447,5 +449,10 @@ def match_columns(table: TableConfig, src_cols: List[Column], tgt_cols: List[Col
             continue
         used.add(tc.name.lower())
         pairs.append(ColumnPair(sc, tc, rtrim=table.rtrim_char, empty_as_null=table.empty_string_as_null))
-    extra = [c.name for c in tgt_cols if c.name.lower() not in used]
-    return SchemaMatch(pairs, missing, extra, excluded)
+    patterns = [p.lower() for p in table.ignore_target_columns]
+    extra, ignored = [], []
+    for c in tgt_cols:
+        if c.name.lower() in used:
+            continue
+        (ignored if any(fnmatch.fnmatchcase(c.name.lower(), p) for p in patterns) else extra).append(c.name)
+    return SchemaMatch(pairs, missing, extra, excluded, ignored)
